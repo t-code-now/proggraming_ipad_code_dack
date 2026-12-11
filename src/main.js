@@ -306,8 +306,7 @@ async function boot() {
     });
     if (!url) return;
     // the whole pairing link pasted: …#remote=<url>&token=<token>
-    const link = url.match(/[#&?]remote=([^&\s]+)&token=([^&\s]+)/);
-    if (link) return connectRemote(decodeURIComponent(link[1]), decodeURIComponent(link[2]));
+    if (/token=/.test(url)) return connectRemote(url, ""); // the whole pairing link
     const token = await prompt({ placeholder: "Token", value: "", prompt: "Paste the token the server printed", validate: (v) => (!v.trim() ? "Enter the token" : null) });
     if (!token) return;
     await connectRemote(url, token);

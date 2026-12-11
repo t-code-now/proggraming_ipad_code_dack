@@ -21,11 +21,37 @@ const b64encode = (bytes) => {
 const b64decode = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
 /** Accepts "wss://host", "https://host", "host:port" … and returns a ws(s) URL. */
+const decode = (v) => {
+  try {
+    return decodeURIComponent(v);
+  } catch {
+    return v;
+  }
+};
+
+// Accepts a bare address, a wss:// URL or the whole pairing link (…#remote=wss://…&token=…),
+// even with spaces/newlines that messaging apps add when a long link wraps.
 export function normalizeServerUrl(url) {
-  url = url.trim();
+  url = String(url).replace(/\s+/g, "");
+  const m = url.match(/[#&?]remote=([^&#]+)/);
+  if (m) url = decode(m[1]);
   if (!/^[a-z]+:\/\//i.test(url)) url = (/^(localhost|127\.|\d+\.\d+\.\d+\.\d+)/.test(url) ? "ws://" : "wss://") + url;
   url = url.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
-  return url.replace(/\/+$/, "");
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    u = null;
+  }
+  if (!u || !/^wss?:$/.test(u.protocol) || !/[.:]|^localhost$/.test(u.host)) {
+    throw new Error("that is not a server address. Paste the link the PyCode server printed (it contains wss://…trycloudflare.com)");
+  }
+  return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}`;
+}
+
+export function tokenFromLink(text) {
+  const m = String(text).replace(/\s+/g, "").match(/[#&?]token=([^&#]+)/);
+  return m ? decode(m[1]) : null;
 }
 
 export class RemoteRuntime extends EventTarget {
@@ -40,6 +66,7 @@ export class RemoteRuntime extends EventTarget {
     this.seq = 0;
     try {
       this.config = JSON.parse(localStorage.getItem(KEY) || "null");
+      if (this.config) this.config.url = normalizeServerUrl(this.config.url); // repair a bad saved address
     } catch {
       this.config = null;
     }
@@ -58,7 +85,7 @@ export class RemoteRuntime extends EventTarget {
   }
 
   configure(url, token) {
-    this.config = { url: normalizeServerUrl(url), token: token.trim() };
+    this.config = { url: normalizeServerUrl(url), token: tokenFromLink(url) ?? String(token).replace(/\s+/g, "") };
     localStorage.setItem(KEY, JSON.stringify(this.config));
     this.disconnect();
     return this.connect();
