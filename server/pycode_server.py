@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""
+PyCode server — run your iPad code on this computer's real Python.
+
+    python pycode_server.py
+
+Your code is edited on the iPad (no lag) and only runs here, so every library
+works: PyTorch, TensorFlow, GPU, OpenCV, databases, sockets, threads, subprocess…
+
+Only the Python standard library is needed (Python 3.9+). Because the PyCode app is
+served over HTTPS, Safari only allows an encrypted connection (wss://). The server
+therefore starts a free Cloudflare tunnel when `cloudflared` is installed:
+    macOS:   brew install cloudflared
+    Windows: winget install --id Cloudflare.cloudflared
+    Linux:   https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/
+Options: --port, --projects DIR, --no-tunnel, --app-url URL, --python PATH, --new-token
+"""
+import argparse
+import ast
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+APP_URL = "https://t-code-now.github.io/proggraming_ipad_code_dack/"
+CONFIG_DIR = Path.home() / ".pycode"
+IS_WINDOWS = os.name == "nt"
+MAX_SYNC_BYTES = 20_000_000
+IGNORED_DIRS = {"__pycache__", ".git", ".venv", "venv", "env", "node_modules", ".mypy_cache", ".pytest_cache", ".ipynb_checkpoints"}
+IMAGE_START = b"\x1b]pycode-image;"
+IMAGE_END = b"\x07"
+
+# import name -> pip name for common packages whose names differ
+IMPORT_MAP = {
+    "sklearn": "scikit-learn", "cv2": "opencv-python", "PIL": "pillow", "bs4": "beautifulsoup4", "yaml": "pyyaml",
+    "dateutil": "python-dateutil", "skimage": "scikit-image", "Crypto": "pycryptodome", "dotenv": "python-dotenv",
+    "jwt": "PyJWT", "attr": "attrs", "docx": "python-docx", "pptx": "python-pptx", "fitz": "pymupdf",
+    "serial": "pyserial", "telegram": "python-telegram-bot", "discord": "discord.py", "github": "PyGithub",
+    "magic": "python-magic", "OpenGL": "PyOpenGL", "wx": "wxPython", "gi": "PyGObject", "usb": "pyusb",
+    "google.generativeai": "google-generativeai", "torch": "torch", "tf": "tensorflow", "Levenshtein": "python-Levenshtein",
+}
+
+MPL_BACKEND = '''
+import base64, io, sys
+from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
+from matplotlib.backend_bases import FigureManagerBase as FigureManager
+from matplotlib._pylab_helpers import Gcf
+def show(*args, **kwargs):
+    for manager in Gcf.get_all_fig_managers():
+        buf = io.BytesIO()
+        manager.canvas.figure.savefig(buf, format="png", dpi=110, bbox_inches="tight")
+        out = sys.__stdout__.buffer if hasattr(sys.__stdout__, "buffer") else None
+        data = b"\\x1b]pycode-image;" + base64.b64encode(buf.getvalue()) + b"\\x07"
+        if out:
+            sys.__stdout__.flush(); out.write(data); out.flush()
+    Gcf.destroy_all()
+'''
+
+# runs before the user's program: show remaining figures at exit (like the iPad runtime)
+SITE_CUSTOMIZE = '''
+import atexit, sys
+def _pycode_show_figures():
+    plt = sys.modules.get("matplotlib.pyplot")
+    if plt is not None and plt.get_fignums():
+        try:
+            plt.show()
+        except Exception:
+            pass
+atexit.register(_pycode_show_figures)
+'''
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+# ---------------------------------------------------------------- WebSocket (RFC 6455)
+class WebSocket:
+    def __init__(self, reader, writer):
+        self.reader, self.writer = reader, writer
+        self.lock = asyncio.Lock()
+        self.closed = False
+
+    async def recv(self):
+        """Returns a text message, or None when the connection closes."""
+        message = b""
+        while True:
+            head = await self.reader.readexactly(2)
+            fin, opcode = head[0] & 0x80, head[0] & 0x0F
+            masked, length = head[1] & 0x80, head[1] & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", await self.reader.readexactly(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", await self.reader.readexactly(8))[0]
+            if length > 512 * 1024 * 1024:
+                raise ConnectionError("message too large")
+            mask = await self.reader.readexactly(4) if masked else b"\0\0\0\0"
+            payload = bytearray(await self.reader.readexactly(length))
+            for i in range(length):
+                payload[i] ^= mask[i % 4]
+            if opcode == 8:
+                await self.close()
+                return None
+            if opcode == 9:
+                await self._send_frame(10, bytes(payload))
+                continue
+            if opcode == 10:
+                continue
+            message += payload
+            if fin:
+                return message.decode("utf-8", "replace")
+
+    async def _send_frame(self, opcode, data):
+        if self.closed:
+            return
+        n = len(data)
+        if n < 126:
+            header = struct.pack(">BB", 0x80 | opcode, n)
+        elif n < 65536:
+            header = struct.pack(">BBH", 0x80 | opcode, 126, n)
+        else:
+            header = struct.pack(">BBQ", 0x80 | opcode, 127, n)
+        async with self.lock:
+            self.writer.write(header + data)
+            await self.writer.drain()
+
+    async def send(self, obj):
+        try:
+            await self._send_frame(1, json.dumps(obj).encode())
+        except (ConnectionError, RuntimeError):
+            self.closed = True
+
+    async def close(self):
+        if not self.closed:
+            try:
+                await self._send_frame(8, b"")
+            except Exception:
+                pass
+            self.closed = True
+        try:
+            self.writer.close()
+        except Exception:
+            pass
+
+
+async def handshake(reader, writer):
+    request = await reader.readuntil(b"\r\n\r\n")
+    lines = request.decode("latin-1").split("\r\n")
+    headers = {k.strip().lower(): v.strip() for k, v in (l.split(":", 1) for l in lines[1:] if ":" in l)}
+    if headers.get("upgrade", "").lower() != "websocket":
+        body = b"PyCode server is running. Connect from the PyCode app on your iPad.\n"
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
+                     + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        await writer.drain()
+        writer.close()
+        return None
+    accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+    writer.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+    await writer.drain()
+    return WebSocket(reader, writer)
+
+
+# ---------------------------------------------------------------- helpers
+def safe_join(root: Path, rel: str) -> Path:
+    p = (root / rel).resolve()
+    if p != root and root not in p.parents:
+        raise ValueError(f"path outside project: {rel}")
+    return p
+
+
+def missing_imports(code_by_file, project: Path, python: str):
+    """Third-party top-level imports that the chosen interpreter cannot import yet."""
+    names = set()
+    local = {Path(p).stem for p in code_by_file} | {Path(p).parts[0] for p in code_by_file if len(Path(p).parts) > 1}
+    for code in code_by_file.values():
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            continue
+        optional = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Try):
+                for sub in node.body:
+                    optional.update(id(n) for n in ast.walk(sub))
+        for n in ast.walk(tree):
+            if id(n) in optional:
+                continue
+            if isinstance(n, ast.Import):
+                names.update(a.name.split(".")[0] for a in n.names)
+            elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
+                names.add(n.module.split(".")[0])
+    names -= local
+    if not names:
+        return []
+    probe = ("import importlib.util, sys, json\n"
+             "names = json.loads(sys.argv[1])\n"
+             "std = set(getattr(sys, 'stdlib_module_names', ())) | set(sys.builtin_module_names)\n"
+             "print(json.dumps([n for n in names if n not in std and importlib.util.find_spec(n) is None]))")
+    try:
+        out = subprocess.run([python, "-c", probe, json.dumps(sorted(names))], capture_output=True, text=True, cwd=project, timeout=60)
+        return [IMPORT_MAP.get(n, n) for n in json.loads(out.stdout or "[]")]
+    except Exception:
+        return []
+
+
+TRACE_RE = re.compile(r'File "([^"]+)", line (\d+)')
+
+
+class Session:
+    """One connected iPad."""
+
+    def __init__(self, ws, args):
+        self.ws, self.args = ws, args
+        self.proc = None
+        self.helper_dir = CONFIG_DIR / "helpers"
+        self.helper_dir.mkdir(parents=True, exist_ok=True)
+        (self.helper_dir / "pycode_mpl.py").write_text(MPL_BACKEND)
+        (self.helper_dir / "sitecustomize.py").write_text(SITE_CUSTOMIZE)
+        self.project = None
+
+    def project_dir(self, workspace):
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", workspace or "default").strip(". ") or "default"
+        d = (Path(self.args.projects).expanduser() / name).resolve()
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def write_files(self, msg):
+        self.project = self.project_dir(msg.get("workspace"))
+        for f in msg.get("files", []):
+            p = safe_join(self.project, f["path"])
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if "data" in f:
+                p.write_bytes(base64.b64decode(f["data"]))
+            else:
+                p.write_text(f["content"], encoding="utf-8", newline="")
+        # files deleted on the iPad are deleted here too (only inside the PyCode project folder)
+        listing = set(msg.get("listing", []))
+        if listing:
+            for p in self.walk():
+                rel = p.relative_to(self.project).as_posix()
+                if rel not in listing and p.stat().st_mtime < self.last_sync:
+                    p.unlink(missing_ok=True)
+
+    def walk(self):
+        for dirpath, dirnames, filenames in os.walk(self.project):
+            dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".")]
+            for fn in filenames:
+                yield Path(dirpath) / fn
+
+    async def sync_back(self, since):
+        listing, changed, total = [], [], 0
+        for p in self.walk():
+            rel = p.relative_to(self.project).as_posix()
+            listing.append(rel)
+            st = p.stat()
+            if st.st_mtime >= since - 1 and total + st.st_size <= MAX_SYNC_BYTES and rel.split("/")[-1] != ".DS_Store":
+                total += st.st_size
+                changed.append({"path": rel, "data": base64.b64encode(p.read_bytes()).decode()})
+        self.last_sync = time.time()
+        await self.ws.send({"type": "files", "listing": listing, "changed": changed})
+
+    def env(self):
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["MPLBACKEND"] = "module://pycode_mpl"
+        env["PYTHONPATH"] = os.pathsep.join([str(self.helper_dir), str(self.project)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+        env["FORCE_COLOR"] = "1"
+        env.pop("PYTHONSTARTUP", None)
+        return env
+
+    async def stream(self, pipe, kind):
+        buf = b""
+        decoder = __import__("codecs").getincrementaldecoder("utf-8")("replace")
+        while True:
+            chunk = await pipe.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+            # pull out matplotlib images sent by the backend
+            while True:
+                start = buf.find(IMAGE_START)
+                if start < 0:
+                    # keep a possible partial marker at the end
+                    keep = 0
+                    for k in range(1, len(IMAGE_START)):
+                        if buf.endswith(IMAGE_START[:k]):
+                            keep = k
+                    text, buf = (buf[:-keep], buf[-keep:]) if keep else (buf, b"")
+                    break
+                end = buf.find(IMAGE_END, start)
+                if end < 0:
+                    text, buf = buf[:start], buf[start:]
+                    break
+                if start:
+                    await self.emit_text(kind, decoder.decode(buf[:start]))
+                await self.ws.send({"type": "image", "data": buf[start + len(IMAGE_START):end].decode()})
+                buf = buf[end + 1:]
+            else:
+                text = b""
+            if text:
+                await self.emit_text(kind, decoder.decode(text))
+        if buf:
+            await self.emit_text(kind, decoder.decode(buf, final=True))
+
+    async def emit_text(self, kind, text):
+        if not text:
+            return
+        if kind == "err":
+            self.stderr_tail = (self.stderr_tail + text)[-20000:]
+        await self.ws.send({"type": kind, "text": text})
+
+    async def run_process(self, cmd, cwd, msg_id, report_errors=True):
+        self.stderr_tail = ""
+        start = time.time()
+        kwargs = {}
+        if IS_WINDOWS:
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        self.proc = await asyncio.create_subprocess_exec(
+            *cmd, cwd=str(cwd), env=self.env(),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **kwargs)
+        await asyncio.gather(self.stream(self.proc.stdout, "out"), self.stream(self.proc.stderr, "err"))
+        code = await self.proc.wait()
+        self.proc = None
+        if report_errors and code not in (0, None):
+            self.report_error()
+        return code, int((time.time() - start) * 1000)
+
+    def report_error(self):
+        tail = self.stderr_tail
+        if "Traceback" not in tail and "Error" not in tail:
+            return
+        hits = [(f, int(l)) for f, l in TRACE_RE.findall(tail)]
+        for f, line in reversed(hits):
+            try:
+                rel = Path(f).resolve().relative_to(self.project).as_posix()
+            except (ValueError, OSError):
+                continue
+            last = [l for l in tail.strip().splitlines() if l.strip()][-1]
+            asyncio.ensure_future(self.ws.send({"type": "error", "file": rel, "line": line, "col": 1, "message": last.strip()}))
+            return
+
+    async def pip(self, pip_args, msg_id=None):
+        cmd = [self.args.python, "-m", "pip", *pip_args, "--disable-pip-version-check"]
+        await self.ws.send({"type": "info", "text": "$ pip " + " ".join(pip_args)})
+        code, _ = await self.run_process(cmd, self.project or Path.home(), msg_id, report_errors=False)
+        return code
+
+    async def handle(self, msg):
+        t = msg.get("type")
+        mid = msg.get("id")
+        if t == "run":
+            self.write_files(msg)
+            path = safe_join(self.project, msg["path"])
+            if msg.get("autoInstall", True):
+                code_by_file = {f.relative_to(self.project).as_posix(): f.read_text("utf-8", "replace") for f in self.walk() if f.suffix == ".py"}
+                missing = missing_imports(code_by_file, self.project, self.args.python)
+                if missing:
+                    await self.ws.send({"type": "info", "text": "Auto-installing missing packages: " + ", ".join(missing)})
+                    await self.pip(["install", *missing])
+            started = time.time()
+            code, ms = await self.run_process([self.args.python, "-u", str(path), *msg.get("args", [])], path.parent, mid)
+            await self.sync_back(started)
+            await self.ws.send({"type": "done", "id": mid, "code": code, "ms": ms})
+        elif t == "repl":
+            self.write_files(msg)
+            started = time.time()
+            code, _ = await self.run_process([self.args.python, "-u", "-i", "-q"], self.project, mid, report_errors=False)
+            await self.sync_back(started)
+            await self.ws.send({"type": "done", "id": mid, "code": code})
+        elif t == "pip":
+            code = await self.pip(msg.get("args", []))
+            await self.ws.send({"type": "done", "id": mid, "code": code})
+        elif t == "packages":
+            out = await asyncio.to_thread(subprocess.run, [self.args.python, "-m", "pip", "list", "--format", "json", "--disable-pip-version-check"], capture_output=True, text=True)
+            try:
+                lst = [[p["name"], p["version"]] for p in json.loads(out.stdout)]
+            except Exception:
+                lst = []
+            await self.ws.send({"type": "done", "id": mid, "list": lst})
+        elif t == "show":
+            out = await asyncio.to_thread(subprocess.run, [self.args.python, "-m", "pip", "show", msg.get("name", ""), "--disable-pip-version-check"], capture_output=True, text=True)
+            await self.ws.send({"type": "done", "id": mid, "text": out.stdout.strip()})
+
+    def write_stdin(self, data: bytes, eof=False):
+        if self.proc and self.proc.stdin and not self.proc.stdin.is_closing():
+            if data:
+                self.proc.stdin.write(data)
+            if eof:
+                self.proc.stdin.close()
+
+    def interrupt(self, force=False):
+        proc = self.proc
+        if not proc or proc.returncode is not None:
+            return
+        try:
+            if force:
+                if IS_WINDOWS:
+                    proc.kill()
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            elif IS_WINDOWS:
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                os.killpg(proc.pid, signal.SIGINT)
+        except (ProcessLookupError, OSError):
+            pass
+        if not force:
+            asyncio.get_running_loop().call_later(2.5, lambda: self.proc is proc and self.interrupt(force=True))
+
+
+async def client(reader, writer, args, token):
+    peer = writer.get_extra_info("peername")
+    try:
+        ws = await handshake(reader, writer)
+    except Exception:
+        writer.close()
+        return
+    if ws is None:
+        return
+    try:
+        first = json.loads(await asyncio.wait_for(ws.recv(), 15) or "{}")
+    except Exception:
+        await ws.close()
+        return
+    if first.get("type") != "auth" or not hmac.compare_digest(str(first.get("token", "")), token):
+        log(f"rejected connection (wrong token) from {peer}")
+        await ws.send({"type": "auth-failed"})
+        await asyncio.sleep(1)
+        await ws.close()
+        return
+    version = subprocess.run([args.python, "-c", "import sys;print(sys.version.split()[0])"], capture_output=True, text=True).stdout.strip()
+    await ws.send({"type": "hello", "version": version, "host": socket.gethostname(), "platform": f"{platform.system()} {platform.machine()}"})
+    log(f"iPad connected ({peer[0] if peer else '?'})")
+    session = Session(ws, args)
+    session.last_sync = time.time()
+    tasks = set()
+    try:
+        while True:
+            raw = await ws.recv()
+            if raw is None:
+                break
+            msg = json.loads(raw)
+            t = msg.get("type")
+            if t == "stdin":
+                session.write_stdin(msg.get("text", "").encode())
+            elif t == "eof":
+                session.write_stdin(b"", eof=True)
+            elif t == "interrupt":
+                session.interrupt()
+            elif t == "kill":
+                session.interrupt(force=True)
+            else:
+                async def run(m=msg):
+                    try:
+                        await session.handle(m)
+                    except Exception as e:  # report instead of dropping the connection
+                        await ws.send({"type": "err", "text": f"[PyCode server] {type(e).__name__}: {e}\n"})
+                        await ws.send({"type": "done", "id": m.get("id"), "code": 1})
+                task = asyncio.ensure_future(run())
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+    except (asyncio.IncompleteReadError, ConnectionError):
+        pass
+    finally:
+        session.interrupt(force=True)
+        await ws.close()
+        log("iPad disconnected")
+
+
+def load_token(new=False):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    f = CONFIG_DIR / "token"
+    if new or not f.exists():
+        f.write_text(secrets.token_urlsafe(24))
+        try:
+            f.chmod(0o600)
+        except OSError:
+            pass
+    return f.read_text().strip()
+
+
+async def start_tunnel(port):
+    exe = shutil.which("cloudflared")
+    if not exe:
+        return None, None
+    proc = await asyncio.create_subprocess_exec(
+        exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}",
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    deadline = time.time() + 45
+    url = None
+    while time.time() < deadline:
+        try:
+            line = await asyncio.wait_for(proc.stderr.readline(), deadline - time.time())
+        except asyncio.TimeoutError:
+            break
+        if not line:
+            break
+        m = re.search(rb"https://[a-z0-9-]+\.trycloudflare\.com", line)
+        if m:
+            url = m.group(0).decode().replace("https://", "wss://")
+            break
+
+    async def drain():
+        while await proc.stderr.readline():
+            pass
+    asyncio.ensure_future(drain())
+    return proc, url
+
+
+def print_pairing(url, token, app_url):
+    from urllib.parse import quote
+    link = f"{app_url}#remote={quote(url, safe='')}&token={quote(token, safe='')}"
+    print("\n" + "=" * 70)
+    print(" PyCode server is ready")
+    print("=" * 70)
+    print(f" Server address: {url}")
+    print(f" Token:          {token}")
+    print("\n Open this link on the iPad (AirDrop / Messages / Mail it to yourself):")
+    print(f"\n   {link}\n")
+    try:
+        import qrcode  # optional: pip install qrcode
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(link)
+        qr.make()
+        print(" …or scan this QR code with the iPad camera:\n")
+        qr.print_ascii(invert=True)
+    except ImportError:
+        print(" (tip: `pip install qrcode` to show a QR code you can scan with the iPad)")
+    print("=" * 70 + "\n", flush=True)
+
+
+async def main():
+    ap = argparse.ArgumentParser(description="Run PyCode (iPad) programs on this computer.")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--host", default="127.0.0.1", help="bind address (default: local only; the tunnel connects locally)")
+    ap.add_argument("--projects", default=str(Path.home() / "PyCodeProjects"), help="folder where iPad projects are stored")
+    ap.add_argument("--python", default=sys.executable, help="Python interpreter used to run programs (e.g. a venv/conda python)")
+    ap.add_argument("--no-tunnel", action="store_true", help="do not start a cloudflared tunnel")
+    ap.add_argument("--app-url", default=APP_URL)
+    ap.add_argument("--new-token", action="store_true", help="generate a new secret token (disconnects paired iPads)")
+    args = ap.parse_args()
+    token = load_token(args.new_token)
+    Path(args.projects).expanduser().mkdir(parents=True, exist_ok=True)
+
+    server = await asyncio.start_server(lambda r, w: client(r, w, args, token), args.host, args.port, limit=2**26)
+    log(f"listening on {args.host}:{args.port} — projects in {Path(args.projects).expanduser()} — python {args.python}")
+
+    tunnel = None
+    url = f"ws://{args.host}:{args.port}"
+    if not args.no_tunnel:
+        tunnel, turl = await start_tunnel(args.port)
+        if turl:
+            url = turl
+        elif tunnel is None:
+            print("\n! cloudflared is not installed, so the iPad cannot reach this computer yet.")
+            print("  Safari only allows encrypted (wss://) connections from the PyCode app. Install it and run again:")
+            print("    macOS:   brew install cloudflared")
+            print("    Windows: winget install --id Cloudflare.cloudflared")
+            print("    Linux:   see https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/")
+            print("  (Or put this server behind any HTTPS tunnel/proxy, e.g. Tailscale serve, and use --no-tunnel.)\n")
+        else:
+            print("! cloudflared started but did not report an address; check your internet connection.")
+    print_pairing(url, token, args.app_url)
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        if tunnel and tunnel.returncode is None:
+            tunnel.terminate()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nPyCode server stopped.")

@@ -10,7 +10,7 @@ import {
 import { editors, monaco, pathFor, uriFor } from "./editor/editor.js";
 import { Explorer } from "./explorer.js";
 import { TerminalView } from "./terminal.js";
-import { python } from "./python/runtime.js";
+import { python } from "./python/runner.js";
 import { installPythonLanguageFeatures, lsp } from "./python/lsp.js";
 import { SearchView, PackagesView, SettingsView, ProblemsView, PlotsView } from "./views.js";
 import { SAMPLE_PROJECT } from "./sample.js";

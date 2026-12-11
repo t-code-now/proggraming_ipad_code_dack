@@ -2,7 +2,7 @@
 import PyWorker from "./py.worker.js?worker";
 import { vfs, looksText } from "../vfs.js";
 
-class PythonRuntime extends EventTarget {
+export class LocalRuntime extends EventTarget {
   constructor() {
     super();
     this.status = "off"; // off | loading | ready | running | error
@@ -98,19 +98,8 @@ class PythonRuntime extends EventTarget {
     }
   }
 
-  /** Reflect files the program created / changed / deleted back into the project. */
-  applyFiles({ listing, changed }) {
-    const present = new Set(listing);
-    for (const { path, data } of changed) {
-      const cur = vfs.exists(path) ? vfs.read(path) : null;
-      const text = looksText(path, data) ? new TextDecoder().decode(data) : null;
-      if (text !== null) {
-        if (cur !== text) vfs.write(path, text);
-      } else if (!(cur instanceof Uint8Array && cur.length === data.length && cur.every((b, i) => b === data[i]))) {
-        vfs.write(path, data);
-      }
-    }
-    for (const f of vfs.files()) if (!present.has(f.path) && f.mtime < this.runStarted) vfs.delete(f.path);
+  applyFiles(m) {
+    applyFiles(m, this.runStarted);
   }
 
   projectFiles() {
@@ -214,6 +203,10 @@ class PythonRuntime extends EventTarget {
     this.start();
     done?.({ code: 130, more: false });
   }
+  runRepl() {
+    throw new Error("not used for the local runtime");
+  }
+  sendEOF() {}
   restart() {
     this.busy = false;
     const done = this._done;
@@ -222,4 +215,18 @@ class PythonRuntime extends EventTarget {
   }
 }
 
-export const python = new PythonRuntime();
+/** Reflect files the program created / changed / deleted back into the project. */
+export function applyFiles({ listing, changed }, runStarted) {
+  const present = new Set(listing);
+  for (const { path, data } of changed) {
+    const cur = vfs.exists(path) ? vfs.read(path) : null;
+    const text = looksText(path, data) ? new TextDecoder().decode(data) : null;
+    if (text !== null) {
+      if (cur !== text) vfs.write(path, text);
+    } else if (!(cur instanceof Uint8Array && cur.length === data.length && cur.every((b, i) => b === data[i]))) {
+      vfs.write(path, data);
+    }
+  }
+  if (listing) for (const f of vfs.files()) if (!present.has(f.path) && f.mtime < runStarted) vfs.delete(f.path);
+}
+

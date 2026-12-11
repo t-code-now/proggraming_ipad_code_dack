@@ -2,7 +2,7 @@
 import { vfs, basename, dirname } from "./vfs.js";
 import { el, icon, fileIcon, escapeHtml, notify, confirmDialog } from "./ui.js";
 import { settings, SCHEMA } from "./settings.js";
-import { python } from "./python/runtime.js";
+import { python } from "./python/runner.js";
 import { monaco, editors, pathFor } from "./editor/editor.js";
 
 /* ====================== Search ====================== */

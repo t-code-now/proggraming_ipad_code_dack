@@ -6,7 +6,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { vfs, normalize, basename } from "./vfs.js";
 import { settings } from "./settings.js";
-import { python } from "./python/runtime.js";
+import { python } from "./python/runner.js";
 
 const C = {
   reset: "\x1b[0m", bold: "\x1b[1m", dim: "\x1b[2m", red: "\x1b[31m", green: "\x1b[32m",
