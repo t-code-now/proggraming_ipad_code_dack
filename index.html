@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="PyCode" />
+    <meta name="theme-color" content="#181818" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+    <title>PyCode</title>
+  </head>
+  <body>
+    <div id="app" class="booting">
+      <header id="titlebar">
+        <button class="tb-btn" id="menu-btn" title="Menu"><i class="codicon codicon-menu"></i></button>
+        <div class="tb-nav">
+          <button class="tb-btn" id="nav-back" title="Go Back (Ctrl+-)"><i class="codicon codicon-arrow-left"></i></button>
+          <button class="tb-btn" id="nav-fwd" title="Go Forward"><i class="codicon codicon-arrow-right"></i></button>
+        </div>
+        <button id="command-center" title="Search files (⌘P) — commands (⌘⇧P)">
+          <i class="codicon codicon-search"></i><span id="cc-label">project</span>
+        </button>
+        <div class="tb-right">
+          <button class="tb-btn run" id="run-btn" title="Run Python File (F5 / ⌘↵)"><i class="codicon codicon-play"></i></button>
+          <button class="tb-btn stop" id="stop-btn" title="Stop (Ctrl+C in terminal)" hidden><i class="codicon codicon-debug-stop"></i></button>
+          <button class="tb-btn" id="share-btn" title="Share code (⌥S)"><i class="codicon codicon-share"></i></button>
+          <button class="tb-btn" id="toggle-sidebar" title="Toggle Primary Side Bar (⌘B)"><i class="codicon codicon-layout-sidebar-left"></i></button>
+          <button class="tb-btn" id="toggle-panel" title="Toggle Panel (⌘J)"><i class="codicon codicon-layout-panel"></i></button>
+        </div>
+      </header>
+
+      <div id="workbench">
+        <nav id="activitybar">
+          <button class="ab-item active" data-view="explorer" title="Explorer (⌘⇧E)"><i class="codicon codicon-files"></i></button>
+          <button class="ab-item" data-view="search" title="Search (⌘⇧F)"><i class="codicon codicon-search"></i></button>
+          <button class="ab-item" data-view="packages" title="Python Packages"><i class="codicon codicon-package"></i></button>
+          <div class="ab-spacer"></div>
+          <button class="ab-item" data-view="settings" title="Settings (⌘,)"><i class="codicon codicon-settings-gear"></i></button>
+        </nav>
+
+        <aside id="sidebar">
+          <section class="view" id="view-explorer"></section>
+          <section class="view" id="view-search" hidden></section>
+          <section class="view" id="view-packages" hidden></section>
+          <section class="view" id="view-settings" hidden></section>
+        </aside>
+        <div class="sash vertical" id="sash-sidebar"></div>
+
+        <main id="main">
+          <div id="editor-group">
+            <div id="tabs" role="tablist"></div>
+            <div id="breadcrumbs"></div>
+            <div id="editor-host">
+              <div id="monaco"></div>
+              <div id="media-view" hidden></div>
+              <div id="welcome"></div>
+            </div>
+          </div>
+          <div class="sash horizontal" id="sash-panel"></div>
+          <section id="panel">
+            <div id="panel-header">
+              <div class="panel-tabs">
+                <button class="panel-tab" data-panel="problems">PROBLEMS <span class="badge" id="problems-count" hidden>0</span></button>
+                <button class="panel-tab active" data-panel="terminal">TERMINAL</button>
+                <button class="panel-tab" data-panel="plots">PLOTS <span class="badge" id="plots-count" hidden>0</span></button>
+              </div>
+              <div class="panel-actions">
+                <button class="tb-btn" id="term-clear" title="Clear Terminal"><i class="codicon codicon-clear-all"></i></button>
+                <button class="tb-btn" id="term-restart" title="Restart Python"><i class="codicon codicon-debug-restart"></i></button>
+                <button class="tb-btn" id="panel-max" title="Maximize Panel"><i class="codicon codicon-chevron-up"></i></button>
+                <button class="tb-btn" id="panel-close" title="Close Panel"><i class="codicon codicon-close"></i></button>
+              </div>
+            </div>
+            <div id="panel-body">
+              <div class="panel-view" id="panel-problems" hidden></div>
+              <div class="panel-view" id="panel-terminal"></div>
+              <div class="panel-view" id="panel-plots" hidden></div>
+            </div>
+          </section>
+        </main>
+      </div>
+
+      <footer id="statusbar">
+        <div class="sb-left">
+          <button class="sb-item" id="sb-python"><i class="codicon codicon-loading codicon-modifier-spin"></i> <span>Python loading…</span></button>
+          <button class="sb-item" id="sb-problems"><i class="codicon codicon-error"></i> 0 <i class="codicon codicon-warning"></i> 0</button>
+        </div>
+        <div class="sb-right">
+          <button class="sb-item" id="sb-cursor" hidden></button>
+          <button class="sb-item" id="sb-indent" hidden></button>
+          <span class="sb-item" id="sb-encoding" hidden>UTF-8</span>
+          <button class="sb-item" id="sb-lang" hidden></button>
+          <button class="sb-item" id="sb-keys" title="Toggle extra keys bar"><i class="codicon codicon-keyboard"></i></button>
+        </div>
+      </footer>
+
+      <div id="keybar" hidden></div>
+      <div id="quickinput" hidden>
+        <div class="qi-box">
+          <input id="qi-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+          <div id="qi-list" role="listbox"></div>
+        </div>
+      </div>
+      <div id="contextmenu" hidden></div>
+      <div id="notifications"></div>
+      <div id="boot-screen"><div class="boot-logo"></div><div class="boot-text">PyCode</div></div>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

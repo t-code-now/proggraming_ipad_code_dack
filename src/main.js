@@ -1,0 +1,695 @@
+import "@vscode/codicons/dist/codicon.css";
+import "./styles.css";
+import { zipSync, unzipSync } from "fflate";
+import { vfs, basename, normalize } from "./vfs.js";
+import { settings, state } from "./settings.js";
+import {
+  el, icon, registerCommand, runCommand, allCommands, installKeybindings, prettyKey, quickPick, closeQuickPick,
+  initQuickInput, prompt, confirmDialog, notify, contextMenu, fuzzyMatch,
+} from "./ui.js";
+import { editors, monaco, pathFor, uriFor } from "./editor/editor.js";
+import { Explorer } from "./explorer.js";
+import { TerminalView } from "./terminal.js";
+import { python } from "./python/runtime.js";
+import { installPythonLanguageFeatures, lsp } from "./python/lsp.js";
+import { SearchView, PackagesView, SettingsView, ProblemsView, PlotsView } from "./views.js";
+import { SAMPLE_PROJECT } from "./sample.js";
+import { registerServiceWorker } from "./sw-register.js";
+import { shareMenu, readShareLink, clearShareHash } from "./share.js";
+
+const $ = (id) => document.getElementById(id);
+const app = $("app");
+
+async function boot() {
+  // Make the page cross-origin isolated (needed for input() + Stop); reloads once on first visit.
+  if (await registerServiceWorker()) return;
+
+  await vfs.init();
+  if (!vfs.nodes.size && !state.get("seeded", false)) {
+    for (const [p, c] of Object.entries(SAMPLE_PROJECT)) vfs.write(p, c);
+    state.set("seeded", true);
+  }
+
+  editors.init();
+  initQuickInput();
+  const explorer = new Explorer($("view-explorer"), editors);
+  const search = new SearchView($("view-search"));
+  const packages = new PackagesView($("view-packages"));
+  new SettingsView($("view-settings"));
+  const problems = new ProblemsView($("panel-problems"));
+  const plots = new PlotsView($("panel-plots"));
+  const terminal = new TerminalView($("panel-terminal"));
+  explorer.markerState = (p, isDir) => problems.stateFor(p, isDir);
+  editors.markerState = (p) => problems.stateFor(p, false);
+  problems.onUpdate = () => (explorer.render(), editors.render());
+  terminal.onOpen = (p) => editors.open(p, { pin: true });
+
+  installPythonLanguageFeatures();
+  python.start();
+
+  /* ---------------- layout ---------------- */
+  const layout = state.get("layout", { sidebar: true, panel: true, view: "explorer", panelView: "terminal", sidebarW: 260, panelH: null, panelMax: false });
+  const saveLayout = () => state.set("layout", layout);
+  const applyLayout = () => {
+    app.classList.toggle("no-sidebar", !layout.sidebar);
+    app.classList.toggle("no-panel", !layout.panel);
+    app.classList.toggle("panel-max", layout.panel && layout.panelMax);
+    app.style.setProperty("--sidebar-w", `${layout.sidebarW}px`);
+    if (layout.panelH) app.style.setProperty("--panel-h", `${layout.panelH}px`);
+    for (const b of document.querySelectorAll(".ab-item")) b.classList.toggle("active", layout.sidebar && b.dataset.view === layout.view);
+    for (const v of document.querySelectorAll(".view")) v.hidden = v.id !== `view-${layout.view}`;
+    for (const t of document.querySelectorAll(".panel-tab")) t.classList.toggle("active", t.dataset.panel === layout.panelView);
+    for (const v of document.querySelectorAll(".panel-view")) v.hidden = v.id !== `panel-${layout.panelView}`;
+    $("panel-max").innerHTML = "";
+    $("panel-max").append(icon(layout.panelMax ? "chevron-down" : "chevron-up"));
+    $("term-clear").hidden = layout.panelView !== "terminal";
+    if (layout.view === "packages" && layout.sidebar) {
+      packages.visible = true;
+      packages.refresh();
+    } else packages.visible = false;
+    saveLayout();
+    requestAnimationFrame(() => terminal.refit());
+  };
+  const isCompact = () => matchMedia("(max-width: 820px)").matches;
+  const showView = (view, toggle = false) => {
+    if (toggle && layout.sidebar && layout.view === view) layout.sidebar = false;
+    else {
+      layout.sidebar = true;
+      layout.view = view;
+    }
+    applyLayout();
+  };
+  const showPanel = (view, { focus = false, toggle = false } = {}) => {
+    if (toggle && layout.panel && layout.panelView === view) layout.panel = false;
+    else {
+      layout.panel = true;
+      layout.panelView = view;
+    }
+    applyLayout();
+    if (focus && view === "terminal" && layout.panel) setTimeout(() => terminal.focus(), 30);
+  };
+  for (const b of document.querySelectorAll(".ab-item")) b.addEventListener("click", () => showView(b.dataset.view, true));
+  for (const t of document.querySelectorAll(".panel-tab")) t.addEventListener("click", () => showPanel(t.dataset.panel, { focus: true }));
+  $("toggle-sidebar").addEventListener("click", () => runCommand("workbench.action.toggleSidebarVisibility"));
+  $("toggle-panel").addEventListener("click", () => runCommand("workbench.action.togglePanel"));
+  $("panel-close").addEventListener("click", () => ((layout.panel = false), applyLayout()));
+  $("panel-max").addEventListener("click", () => ((layout.panelMax = !layout.panelMax), applyLayout()));
+  $("term-clear").addEventListener("click", () => (layout.panelView === "plots" ? plots.clear() : terminal.clear()));
+  $("term-restart").addEventListener("click", () => runCommand("python.restart"));
+  // in compact (portrait) layout the side bar floats; tapping the editor closes it
+  $("main").addEventListener("pointerdown", () => {
+    if (isCompact() && layout.sidebar) {
+      layout.sidebar = false;
+      applyLayout();
+    }
+  });
+  if (isCompact()) layout.sidebar = false;
+
+  // sashes
+  const drag = (sash, onMove) => {
+    sash.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      sash.setPointerCapture(e.pointerId);
+      sash.classList.add("active");
+      const move = (ev) => onMove(ev);
+      const up = () => {
+        sash.classList.remove("active");
+        sash.removeEventListener("pointermove", move);
+        sash.removeEventListener("pointerup", up);
+        saveLayout();
+        terminal.refit();
+      };
+      sash.addEventListener("pointermove", move);
+      sash.addEventListener("pointerup", up);
+    });
+  };
+  drag($("sash-sidebar"), (e) => {
+    layout.sidebarW = Math.max(170, Math.min(innerWidth * 0.6, e.clientX - $("activitybar").getBoundingClientRect().right));
+    app.style.setProperty("--sidebar-w", `${layout.sidebarW}px`);
+  });
+  drag($("sash-panel"), (e) => {
+    const r = $("main").getBoundingClientRect();
+    layout.panelH = Math.max(80, Math.min(r.height - 80, r.bottom - e.clientY));
+    app.style.setProperty("--panel-h", `${layout.panelH}px`);
+  });
+  applyLayout();
+
+  /* ---------------- running Python ---------------- */
+  const runtimeMarkers = new Set();
+  const clearRuntimeMarkers = () => {
+    for (const p of runtimeMarkers) {
+      const m = monaco.editor.getModel(uriFor(p));
+      if (m) monaco.editor.setModelMarkers(m, "runtime", []);
+    }
+    runtimeMarkers.clear();
+  };
+  python.addEventListener("error", (e) => {
+    const { file, line, col, message } = e.detail;
+    if (!vfs.exists(file)) return;
+    const model = editors.getModel(file);
+    const lineLen = model.getLineMaxColumn(Math.min(line, model.getLineCount()));
+    const startCol = Math.max(model.getLineFirstNonWhitespaceColumn(line) || 1, 1);
+    monaco.editor.setModelMarkers(model, "runtime", [
+      { startLineNumber: line, startColumn: startCol, endLineNumber: line, endColumn: lineLen, message, severity: monaco.MarkerSeverity.Error, source: "Runtime" },
+    ]);
+    runtimeMarkers.add(file);
+    const sub = model.onDidChangeContent(() => {
+      monaco.editor.setModelMarkers(model, "runtime", []);
+      sub.dispose();
+    });
+    if (editors.active === file) {
+      editors.editor.revealLineInCenterIfOutsideViewport(line);
+      editors.editor.setPosition({ lineNumber: line, column: startCol });
+    }
+  });
+  plots.onNew = () => {
+    if (layout.panelView !== "plots") showPanel("plots");
+  };
+
+  const runTarget = (path) => {
+    path ??= editors.active;
+    if (path && path.endsWith(".py") && vfs.exists(path)) return path;
+    if (vfs.exists("main.py")) return "main.py";
+    return null;
+  };
+  registerCommand("python.runFile", "Python: Run Python File in Terminal", async (path) => {
+    const target = runTarget(typeof path === "string" ? path : undefined);
+    if (!target) return notify("Open a Python file (.py) to run it.", { type: "warning" });
+    if (python.status === "running") return;
+    await editors.saveAll();
+    clearRuntimeMarkers();
+    showPanel("terminal");
+    setTimeout(() => terminal.focus(), 30);
+    await terminal.runFromButton(target);
+  }, { key: ["F5", "CtrlCmd+Enter", "Ctrl+F5"] });
+  registerCommand("python.stop", "Python: Stop Running Program (KeyboardInterrupt)", () => python.interrupt(), { key: "Shift+F5" });
+  registerCommand("python.restart", "Python: Restart Python", () => {
+    python.restart();
+    terminal.mode = "shell";
+    terminal.write("\r\n\x1b[90mPython restarted.\x1b[0m\r\n");
+    terminal.showPrompt();
+  });
+  registerCommand("python.startREPL", "Python: Start REPL", () => {
+    showPanel("terminal", { focus: true });
+    if (terminal.mode === "shell") {
+      terminal.term.write("\r\x1b[2K");
+      terminal.startRepl();
+    }
+  });
+  registerCommand("python.execSelectionInTerminal", "Python: Run Selection/Line in Python Terminal", async () => {
+    const ed = editors.editor;
+    const model = ed.getModel();
+    if (!model || python.status === "running") return;
+    const sel = ed.getSelection();
+    let code = model.getValueInRange(sel);
+    if (sel.isEmpty()) {
+      code = model.getLineContent(sel.startLineNumber);
+      ed.setPosition({ lineNumber: Math.min(sel.startLineNumber + 1, model.getLineCount()), column: 1 });
+    }
+    if (!code.trim()) return;
+    showPanel("terminal");
+    if (terminal.mode === "shell") {
+      terminal.term.write("\r\x1b[2K");
+      terminal.startRepl();
+    }
+    // dedent and send line by line like VS Code does
+    const lines = code.replace(/\t/g, "    ").split("\n");
+    const indent = Math.min(...lines.filter((l) => l.trim()).map((l) => l.match(/^ */)[0].length));
+    const body = lines.map((l) => l.slice(indent));
+    if (body.length > 1 && /^\s/.test(body[body.length - 1])) body.push("");
+    terminal.onData(body.join("\r") + "\r");
+  }, { key: "Shift+Enter", when: () => editors.editor.hasTextFocus() && editors.editor.getModel()?.getLanguageId() === "python" });
+  $("run-btn").addEventListener("click", () => runCommand("python.runFile"));
+  $("stop-btn").addEventListener("click", () => runCommand("python.stop"));
+  terminal.onRunState = (running) => {
+    app.classList.toggle("running", running);
+    $("run-btn").hidden = running;
+    $("stop-btn").hidden = !running;
+  };
+
+  const sbPython = $("sb-python");
+  const renderPython = () => {
+    const st = python.status;
+    sbPython.innerHTML = "";
+    if (st === "loading") sbPython.append(icon("loading", "codicon-modifier-spin"), " Python loading…");
+    else if (st === "error") sbPython.append(icon("error"), " Python failed");
+    else sbPython.append(icon(st === "running" ? "sync" : "python", st === "running" ? "codicon-modifier-spin" : ""), ` ${python.version || "3"} (Pyodide)`);
+  };
+  python.addEventListener("status", renderPython);
+  renderPython();
+  sbPython.addEventListener("click", (e) => {
+    const r = sbPython.getBoundingClientRect();
+    contextMenu(r.left, r.top - 120, [
+      { label: "Run Python File", run: () => runCommand("python.runFile") },
+      { label: "Start REPL", run: () => runCommand("python.startREPL") },
+      { label: "Restart Python", run: () => runCommand("python.restart") },
+      { label: "Manage Packages", run: () => showView("packages") },
+    ]);
+  });
+
+  packages.onInstall = async (names) => {
+    showPanel("terminal");
+    terminal.term.write("\r\x1b[2K");
+    await terminal.exec(`pip install ${names.join(" ")}`);
+    terminal.showPrompt();
+    packages.refresh();
+  };
+  packages.onUninstall = async (names) => {
+    showPanel("terminal");
+    terminal.term.write("\r\x1b[2K");
+    await terminal.exec(`pip uninstall ${names.join(" ")}`);
+    terminal.showPrompt();
+    notify("Uninstalled. Restart Python for it to disappear completely.", { actions: [{ label: "Restart Python", run: () => runCommand("python.restart") }] });
+    packages.refresh();
+  };
+
+  /* ---------------- status bar ---------------- */
+  const sbCursor = $("sb-cursor");
+  const sbLang = $("sb-lang");
+  const sbIndent = $("sb-indent");
+  const sbEnc = $("sb-encoding");
+  const updateStatus = () => {
+    const model = editors.editor.getModel();
+    const show = !!model;
+    sbCursor.hidden = sbLang.hidden = sbIndent.hidden = sbEnc.hidden = !show;
+    if (!show) return;
+    const pos = editors.editor.getPosition();
+    const sel = editors.editor.getSelection();
+    const selLen = sel && !sel.isEmpty() ? model.getValueInRange(sel).length : 0;
+    sbCursor.textContent = `Ln ${pos?.lineNumber ?? 1}, Col ${pos?.column ?? 1}${selLen ? ` (${selLen} selected)` : ""}`;
+    sbIndent.textContent = `Spaces: ${model.getOptions().tabSize}`;
+    sbLang.textContent = editors.languageName(pathFor(model.uri) ?? model.uri.path);
+  };
+  editors.editor.onDidChangeCursorSelection(updateStatus);
+  editors.editor.onDidChangeModel(updateStatus);
+  sbCursor.addEventListener("click", () => runCommand("workbench.action.gotoLine"));
+  sbIndent.addEventListener("click", () => showView("settings"));
+  $("sb-problems").addEventListener("click", () => showPanel("problems", { toggle: true }));
+  editors.addEventListener("active", (e) => {
+    $("cc-label").textContent = e.detail.path ? `${vfs.ws} — ${basename(e.detail.path)}` : vfs.ws;
+    document.title = e.detail.path ? `${basename(e.detail.path)} — PyCode` : "PyCode";
+    updateStatus();
+  });
+  editors.addEventListener("command", (e) => runCommand(...[].concat(e.detail)));
+  $("cc-label").textContent = vfs.ws;
+  $("command-center").addEventListener("click", () => runCommand("workbench.action.quickOpen"));
+  $("menu-btn").addEventListener("click", () => {
+    const r = $("menu-btn").getBoundingClientRect();
+    contextMenu(r.left, r.bottom + 4, [
+      { label: "New File…", key: "CtrlCmd+N", run: () => runCommand("file.newFile") },
+      { label: "New Folder…", run: () => runCommand("file.newFolder") },
+      { label: "Upload Files…", run: () => explorer.upload() },
+      "-",
+      { label: "Save", key: "CtrlCmd+S", run: () => runCommand("workbench.action.files.save") },
+      { label: "Save All", run: () => runCommand("workbench.action.files.saveAll") },
+      "-",
+      { label: "New Workspace…", run: () => runCommand("workbench.newWorkspace") },
+      { label: "Switch Workspace…", run: () => runCommand("workbench.switchWorkspace") },
+      { label: "Import Project (.zip)…", run: () => runCommand("workbench.importZip") },
+      { label: "Export Project (.zip)", run: () => runCommand("workbench.exportZip") },
+      "-",
+      { label: "Command Palette…", key: "CtrlCmd+Shift+P", run: () => runCommand("workbench.action.showCommands") },
+      { label: "Settings", key: "CtrlCmd+,", run: () => showView("settings") },
+      { label: "Keyboard Shortcuts", run: () => runCommand("workbench.action.keybindings") },
+    ]);
+  });
+
+  /* ---------------- commands ---------------- */
+  registerCommand("workbench.action.showCommands", "Show All Commands", () => openPalette(">"), { key: ["CtrlCmd+Shift+P", "F1"] });
+  registerCommand("workbench.action.quickOpen", "Go to File…", () => openPalette(""), { key: ["CtrlCmd+P", "CtrlCmd+E"] });
+  registerCommand("workbench.action.gotoLine", "Go to Line/Column…", () => openPalette(":"), { key: "Ctrl+G" });
+  registerCommand("workbench.action.gotoSymbol", "Go to Symbol in Editor…", () => openPalette("@"), { key: "CtrlCmd+Shift+O" });
+  registerCommand("file.newFile", "File: New File…", () => {
+    showView("explorer");
+    explorer.startCreate("file");
+  }, { key: ["CtrlCmd+N", "Alt+N"] });
+  registerCommand("file.newFolder", "File: New Folder…", () => {
+    showView("explorer");
+    explorer.startCreate("folder");
+  });
+  registerCommand("workbench.action.files.save", "File: Save", () => editors.save(), { key: "CtrlCmd+S" });
+  registerCommand("workbench.action.files.saveAll", "File: Save All", () => editors.saveAll(), { key: "CtrlCmd+Alt+S" });
+  registerCommand("workbench.action.closeActiveEditor", "View: Close Editor", () => editors.active && editors.close(editors.active), { key: ["CtrlCmd+W", "Alt+W"] });
+  registerCommand("workbench.action.closeAllEditors", "View: Close All Editors", () => editors.closeAll());
+  registerCommand("workbench.action.nextEditor", "View: Open Next Editor", () => cycleTab(1), { key: ["Ctrl+Tab", "CtrlCmd+Alt+ArrowRight", "CtrlCmd+Shift+]"] });
+  registerCommand("workbench.action.previousEditor", "View: Open Previous Editor", () => cycleTab(-1), { key: ["Ctrl+Shift+Tab", "CtrlCmd+Alt+ArrowLeft", "CtrlCmd+Shift+["] });
+  registerCommand("workbench.action.navigateBack", "Go Back", () => editors.navigate(-1), { key: "Ctrl+-" });
+  registerCommand("workbench.action.navigateForward", "Go Forward", () => editors.navigate(1), { key: "Ctrl+Shift+-" });
+  $("nav-back").addEventListener("click", () => editors.navigate(-1));
+  $("nav-fwd").addEventListener("click", () => editors.navigate(1));
+  registerCommand("workbench.action.toggleSidebarVisibility", "View: Toggle Primary Side Bar Visibility", () => ((layout.sidebar = !layout.sidebar), applyLayout()), { key: "CtrlCmd+B" });
+  registerCommand("workbench.action.togglePanel", "View: Toggle Panel Visibility", () => {
+    layout.panel = !layout.panel;
+    applyLayout();
+    if (layout.panel && layout.panelView === "terminal") terminal.focus();
+    else if (!layout.panel) editors.editor.focus();
+  }, { key: "CtrlCmd+J" });
+  registerCommand("workbench.action.toggleMaximizedPanel", "View: Toggle Maximized Panel", () => ((layout.panel = true), (layout.panelMax = !layout.panelMax), applyLayout()));
+  registerCommand("workbench.action.terminal.toggleTerminal", "View: Toggle Terminal", () => {
+    if (layout.panel && layout.panelView === "terminal" && document.activeElement?.closest?.("#panel-terminal")) {
+      layout.panel = false;
+      applyLayout();
+      editors.editor.focus();
+    } else showPanel("terminal", { focus: true });
+  }, { key: ["Ctrl+`", "CtrlCmd+`", "Ctrl+'"] });
+  registerCommand("workbench.action.terminal.clear", "Terminal: Clear", () => terminal.clear());
+  registerCommand("workbench.view.explorer", "View: Show Explorer", () => showView("explorer"), { key: "CtrlCmd+Shift+E" });
+  registerCommand("workbench.view.search", "View: Show Search", () => {
+    showView("search");
+    const sel = editors.editor.getModel() && editors.editor.getModel().getValueInRange(editors.editor.getSelection());
+    search.focus(sel && !sel.includes("\n") ? sel : "");
+  }, { key: "CtrlCmd+Shift+F" });
+  registerCommand("workbench.view.packages", "View: Show Python Packages", () => showView("packages"), { key: "CtrlCmd+Shift+X" });
+  registerCommand("workbench.view.problems", "View: Show Problems", () => showPanel("problems"), { key: "CtrlCmd+Shift+M" });
+  registerCommand("workbench.view.plots", "View: Show Plots", () => showPanel("plots"));
+  registerCommand("workbench.action.openSettings", "Preferences: Open Settings", () => showView("settings"), { key: "CtrlCmd+," });
+  registerCommand("workbench.action.toggleTheme", "Preferences: Toggle Light/Dark Theme", () =>
+    settings.set("workbench.colorTheme", settings.get("workbench.colorTheme") === "light" ? "dark" : "light"));
+  registerCommand("workbench.action.selectTheme", "Preferences: Color Theme", async () => {
+    const r = await quickPick({ placeholder: "Select Color Theme", items: [{ label: "Dark Modern", id: "dark" }, { label: "Light Modern", id: "light" }] });
+    if (r?.id) settings.set("workbench.colorTheme", r.id);
+  });
+  registerCommand("editor.action.fontZoomIn", "View: Zoom In (Editor Font)", () => settings.set("editor.fontSize", Math.min(40, settings.get("editor.fontSize") + 1)), { key: ["CtrlCmd+=", "CtrlCmd+Shift+="] });
+  registerCommand("editor.action.fontZoomOut", "View: Zoom Out (Editor Font)", () => settings.set("editor.fontSize", Math.max(8, settings.get("editor.fontSize") - 1)), { key: "CtrlCmd+-" });
+  registerCommand("editor.action.toggleWordWrap", "View: Toggle Word Wrap", () => settings.set("editor.wordWrap", settings.get("editor.wordWrap") === "off" ? "on" : "off"), { key: "Alt+Z" });
+  registerCommand("editor.toggleMinimap", "View: Toggle Minimap", () => settings.set("editor.minimap.enabled", !settings.get("editor.minimap.enabled")));
+  registerCommand("editor.action.formatDocument", "Format Document (Black)", () => editors.editor.getAction("editor.action.formatDocument")?.run(), { key: "Shift+Alt+F" });
+  registerCommand("workbench.action.keybindings", "Preferences: Open Keyboard Shortcuts", () =>
+    quickPick({
+      placeholder: "Keyboard Shortcuts",
+      items: allCommands().filter((c) => c.key).map((c) => ({ label: c.title, keybinding: prettyKey(c.key), id: c.id })),
+      onAccept: (item) => item && setTimeout(() => runCommand(item.id), 0),
+    }));
+  registerCommand("workbench.action.reloadWindow", "Developer: Reload Window", () => location.reload());
+  registerCommand("explorer.revealActive", "File: Reveal Active File in Explorer", () => editors.active && explorer.reveal(editors.active, true));
+  registerCommand("toggle.keybar", "View: Toggle Extra Keys Bar", () => {
+    const cur = settings.get("workbench.keybar");
+    settings.set("workbench.keybar", cur === "always" ? "never" : "always");
+  });
+
+  // Sharing
+  const modelText = (p) => monaco.editor.getModel(uriFor(p))?.getValue();
+  registerCommand("workbench.action.share", "Share…", async (path) => {
+    const target = typeof path === "string" ? path : editors.active && !editors.active.startsWith("lib:") ? editors.active : null;
+    await shareMenu(target, modelText);
+  }, { key: "Alt+S" });
+  $("share-btn").addEventListener("click", () => runCommand("workbench.action.share"));
+  editors.editor.addAction({
+    id: "pycode.share",
+    label: "Share…",
+    contextMenuGroupId: "9_cutcopypaste",
+    contextMenuOrder: 10,
+    run: () => runCommand("workbench.action.share"),
+  });
+  editors.editor.addAction({
+    id: "pycode.run",
+    label: "Run Python File",
+    contextMenuGroupId: "navigation",
+    contextMenuOrder: 0,
+    precondition: undefined,
+    run: () => runCommand("python.runFile"),
+  });
+  editors.editor.addAction({
+    id: "pycode.runSelection",
+    label: "Run Selection/Line in Python Terminal",
+    contextMenuGroupId: "navigation",
+    contextMenuOrder: 0.5,
+    run: () => runCommand("python.execSelectionInTerminal"),
+  });
+
+  // Workspaces
+  registerCommand("workbench.switchWorkspace", "Workspaces: Switch Workspace…", async () => {
+    const list = await vfs.workspaces();
+    const r = await quickPick({
+      placeholder: "Select a workspace to open",
+      items: [...list.map((w) => ({ label: w, description: w === vfs.ws ? "current" : "", icon: "folder", id: w })), { separator: true }, { label: "New Workspace…", icon: "add", id: "\u0000new" }],
+    });
+    if (!r) return;
+    if (r.id === "\u0000new") return runCommand("workbench.newWorkspace");
+    if (r.id !== vfs.ws) await switchWorkspace(r.id);
+  });
+  registerCommand("workbench.newWorkspace", "Workspaces: New Workspace…", async () => {
+    const list = await vfs.workspaces();
+    const name = await prompt({ placeholder: "Workspace name", prompt: "Name of the new project", validate: (v) => (!v.trim() ? "Please enter a name" : list.includes(v.trim()) ? "A workspace with this name already exists" : /[/\\]/.test(v) ? "Name cannot contain slashes" : null) });
+    if (!name) return;
+    await switchWorkspace(name.trim(), true);
+  });
+  registerCommand("workbench.deleteWorkspace", "Workspaces: Delete Workspace…", async () => {
+    const list = (await vfs.workspaces()).filter((w) => w !== vfs.ws);
+    if (!list.length) return notify("There are no other workspaces to delete (you cannot delete the open one).");
+    const r = await quickPick({ placeholder: "Select a workspace to delete", items: list.map((w) => ({ label: w, icon: "trash", id: w })) });
+    if (r && (await confirmDialog(`Delete workspace '${r.id}' and all its files? This cannot be undone.`, "Delete"))) await vfs.deleteWorkspace(r.id);
+  });
+  registerCommand("workbench.exportZip", "Workspaces: Export Project as .zip", () => {
+    const files = {};
+    for (const f of vfs.files()) files[f.path] = f.data ?? new TextEncoder().encode(f.content);
+    const zip = zipSync(files, { level: 6 });
+    const a = el("a", { href: URL.createObjectURL(new Blob([zip], { type: "application/zip" })), download: `${vfs.ws}.zip` });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  });
+  registerCommand("workbench.importZip", "Workspaces: Import Project from .zip…", () => {
+    const input = el("input", { type: "file", accept: ".zip,application/zip" });
+    input.addEventListener("change", async () => {
+      const file = input.files[0];
+      if (!file) return;
+      const entries = unzipSync(new Uint8Array(await file.arrayBuffer()));
+      const paths = Object.keys(entries).filter((p) => !p.endsWith("/") && !p.startsWith("__MACOSX") && !p.includes("/."));
+      // strip a common top-level folder (zip of a folder)
+      const tops = new Set(paths.map((p) => p.split("/")[0]));
+      const strip = tops.size === 1 && paths.every((p) => p.includes("/")) ? [...tops][0].length + 1 : 0;
+      const base = file.name.replace(/\.zip$/i, "");
+      const list = await vfs.workspaces();
+      let name = base;
+      for (let i = 2; list.includes(name); i++) name = `${base} ${i}`;
+      await switchWorkspace(name, true, true);
+      for (const p of paths) {
+        const data = entries[p];
+        let text = null;
+        try {
+          text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+          if (text.includes("\u0000")) text = null;
+        } catch {}
+        vfs.write(normalize(p.slice(strip)), text ?? data);
+      }
+      notify(`Imported ${paths.length} files into workspace '${name}'.`);
+    });
+    input.click();
+  });
+
+  async function switchWorkspace(name, fresh = false, empty = false) {
+    await editors.saveAll();
+    await vfs.load(name);
+    if (fresh && !vfs.nodes.size && !empty) vfs.write("main.py", 'print("Hello from ' + name.replace(/["\\]/g, "") + '!")\n');
+    $("cc-label").textContent = name;
+    python.restart();
+    terminal.mode = "shell";
+    terminal.write(`\r\n\x1b[90mOpened workspace ${name}\x1b[0m\r\n`);
+    terminal.showPrompt();
+    if (!editors.restoreTabs() && vfs.exists("main.py")) editors.open("main.py", { pin: true });
+  }
+
+  function cycleTab(d) {
+    const tabs = editors.tabs;
+    if (!tabs.length) return;
+    const i = tabs.findIndex((t) => t.path === editors.active);
+    editors.open(tabs[(i + d + tabs.length) % tabs.length].path);
+  }
+
+  /* ---------------- command palette ---------------- */
+  const recent = () => state.get(`recent.${vfs.ws}`, []);
+  editors.addEventListener("active", (e) => {
+    if (!e.detail.path || e.detail.path.startsWith("lib:")) return;
+    state.set(`recent.${vfs.ws}`, [e.detail.path, ...recent().filter((p) => p !== e.detail.path)].slice(0, 30));
+  });
+  const recentCommands = () => state.get("recentCommands", []);
+
+  async function openPalette(prefix) {
+    let symbols = null;
+    let symbolsFor = null;
+    const editorActions = () =>
+      editors.editor.getModel()
+        ? editors.editor.getSupportedActions().filter((a) => a.label && a.isSupported()).map((a) => ({ id: `monaco:${a.id}`, title: a.label, run: () => a.run() }))
+        : [];
+    const r = await quickPick({
+      value: prefix,
+      placeholder: "Search files by name (append : to go to line or @ to go to symbol)",
+      filterText: (v) => (v.startsWith(">") ? v.slice(1).trim() : v.startsWith(":") || v.startsWith("@") ? v.slice(1).trim() : v.trim()),
+      provider: async (v) => {
+        if (v.startsWith(">")) {
+          const seen = new Set();
+          const cmds = [...allCommands(), ...editorActions()].filter((c) => !seen.has(c.title) && seen.add(c.title));
+          const rec = recentCommands();
+          cmds.sort((a, b) => {
+            const ra = rec.indexOf(a.id);
+            const rb = rec.indexOf(b.id);
+            if (ra !== rb) return (ra < 0 ? 999 : ra) - (rb < 0 ? 999 : rb);
+            return a.title.localeCompare(b.title);
+          });
+          return cmds.map((c) => ({ label: c.title, keybinding: prettyKey(c.key), id: c.id, run: c.run, description: rec.includes(c.id) && !v.slice(1).trim() ? "recently used" : "" }));
+        }
+        if (v.startsWith(":")) {
+          const model = editors.editor.getModel();
+          if (!model) return [{ label: "Open a text editor first to go to a line." }];
+          const [ln, col] = v.slice(1).split(/[:,]/).map((n) => parseInt(n, 10));
+          const pos = editors.editor.getPosition();
+          return [{ label: ln ? `Go to line ${ln}${col ? `, character ${col}` : ""}` : `Current Line: ${pos.lineNumber}, Character: ${pos.column}. Type a line number between 1 and ${model.getLineCount()} to navigate to.`, goto: ln ? { line: ln, col: col || 1 } : null }];
+        }
+        if (v.startsWith("@")) {
+          const model = editors.editor.getModel();
+          if (!model) return [{ label: "Open a text editor first to go to a symbol." }];
+          if (symbolsFor !== model.getVersionId()) {
+            symbolsFor = model.getVersionId();
+            symbols = await lsp.request("symbols", { code: model.getValue(), path: pathFor(model.uri) ?? "x.py" }, false).catch(() => []);
+          }
+          return (symbols ?? []).map((s) => ({ label: s.name, description: s.container, icon: s.type === "class" ? "symbol-class" : s.type === "function" ? "symbol-method" : "symbol-variable", goto: { line: s.line, col: s.col } }));
+        }
+        const rec = recent();
+        const files = vfs.files().map((f) => f.path);
+        const q = v.trim();
+        const items = files.map((p) => ({ label: basename(p), description: p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "", path: p, icon: "file" }));
+        if (!q) {
+          const recentItems = rec.filter((p) => files.includes(p)).map((p) => items.find((i) => i.path === p));
+          const rest = items.filter((i) => !rec.includes(i.path));
+          return [...recentItems.map((i) => ({ ...i, description: (i.description ? i.description + "  " : "") + "recently opened" })), ...rest];
+        }
+        return items.map((i) => ({ ...i, _full: fuzzyMatch(q, i.path) })).filter((i) => i._full || fuzzyMatch(q, i.label));
+      },
+      onAccept: (item, v) => {
+        if (!item) return "keep";
+        if (item.run) {
+          state.set("recentCommands", [item.id, ...recentCommands().filter((c) => c !== item.id)].slice(0, 10));
+          setTimeout(() => item.run(), 0);
+        } else if (item.goto) {
+          setTimeout(() => {
+            editors.editor.setPosition({ lineNumber: item.goto.line, column: item.goto.col });
+            editors.editor.revealLineInCenter(item.goto.line);
+            editors.editor.focus();
+          }, 0);
+        } else if (item.path) {
+          editors.open(item.path, { pin: true });
+        } else return "keep";
+      },
+    });
+    return r;
+  }
+
+  installKeybindings({});
+  window.__pycode = { editors, python, lsp, monaco, vfs, terminal };
+
+  /* ---------------- extra keys bar ---------------- */
+  setupKeybar(terminal);
+
+  /* ---------------- restore session ---------------- */
+  if (!editors.restoreTabs()) {
+    if (vfs.exists("main.py")) editors.open("main.py", { pin: true, focus: false });
+  }
+  const importShared = async () => {
+    const shared = readShareLink();
+    if (!shared) return;
+    clearShareHash();
+    const count = Object.keys(shared.files ?? {}).length;
+    if (!count) return;
+    const ok = await confirmDialog(`Open shared code '${shared.name}' (${count} file${count > 1 ? "s" : ""}) in a new workspace?`, "Open");
+    if (!ok) return;
+    const list = await vfs.workspaces();
+    const base = `shared - ${String(shared.name).replace(/\.py$/, "").replace(/[/\\]/g, "") || "code"}`;
+    let name = base;
+    for (let i = 2; list.includes(name); i++) name = `${base} ${i}`;
+    await switchWorkspace(name, true, true);
+    for (const [p, c] of Object.entries(shared.files)) if (typeof c === "string") vfs.write(normalize(p), c);
+    const open = shared.open && vfs.exists(shared.open) ? shared.open : Object.keys(shared.files)[0];
+    editors.open(open, { pin: true });
+  };
+  window.addEventListener("hashchange", importShared);
+  app.classList.remove("booting");
+  importShared();
+  setTimeout(() => terminal.refit(), 100);
+
+  // save before the app goes to the background (iPadOS may kill it)
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      editors.saveAll();
+      vfs.flush();
+    }
+  });
+  window.addEventListener("pagehide", () => vfs.flush());
+}
+
+/* ---------------- on-screen keyboard helpers ---------------- */
+function setupKeybar(terminal) {
+  const bar = $("keybar");
+  let lastFocus = "editor";
+  editors.editor.onDidFocusEditorText(() => (lastFocus = "editor"));
+  $("panel-terminal").addEventListener("focusin", () => (lastFocus = "terminal"));
+
+  const send = (kind, value) => {
+    if (lastFocus === "terminal") {
+      const seq = { left: "\x1b[D", right: "\x1b[C", up: "\x1b[A", down: "\x1b[B", tab: "\t", esc: "\x1b", home: "\x01", end: "\x05", ctrlc: "\x03" }[value];
+      terminal.onData(kind === "text" ? value : seq ?? "");
+      return;
+    }
+    const ed = editors.editor;
+    if (!ed.getModel()) return;
+    ed.focus();
+    if (kind === "text") ed.trigger("keybar", "type", { text: value });
+    else {
+      const cmd = {
+        left: "cursorLeft", right: "cursorRight", up: "cursorUp", down: "cursorDown", tab: "tab", outdent: "outdent",
+        home: "cursorHome", end: "cursorEnd", undo: "undo", redo: "redo",
+      }[value];
+      if (value === "esc") ed.trigger("keybar", "hideSuggestWidget", {});
+      else if (value === "comment") ed.getAction("editor.action.commentLine")?.run();
+      else if (value === "suggest") ed.trigger("keybar", "editor.action.triggerSuggest", {});
+      else if (cmd === "undo" || cmd === "redo") ed.trigger("keybar", cmd, null);
+      else if (cmd) ed.trigger("keybar", cmd, {});
+    }
+  };
+  const keys = [
+    ["Esc", "key", "esc", "wide"], ["Tab", "key", "tab", "wide"], ["⇤", "key", "outdent"],
+    "|", ["←", "key", "left"], ["↓", "key", "down"], ["↑", "key", "up"], ["→", "key", "right"],
+    "|", ["(", "text", "("], [")", "text", ")"], ["[", "text", "["], ["]", "text", "]"], ["{", "text", "{"], ["}", "text", "}"],
+    [":", "text", ":"], ["=", "text", "="], ['"', "text", '"'], ["'", "text", "'"], ["_", "text", "_"], ["#", "text", "#"],
+    ["<", "text", "<"], [">", "text", ">"], ["+", "text", "+"], ["-", "text", "-"], ["*", "text", "*"], ["/", "text", "/"],
+    ["\\", "text", "\\"], ["|", "text", "|"], [",", "text", ","], [".", "text", "."],
+    "|", ["Ctrl+C", "key", "ctrlc", "wide"], ["⌘/", "key", "comment", "wide"], ["⤺", "key", "undo"], ["⤻", "key", "redo"], ["Hints", "key", "suggest", "wide"],
+    ["▶ Run", "run", "", "wide"],
+  ];
+  for (const k of keys) {
+    if (k === "|") {
+      bar.append(el("span", { class: "kb-sep" }));
+      continue;
+    }
+    const [label, kind, value, cls] = k;
+    const b = el("button", { class: cls ?? "" }, label);
+    b.addEventListener("pointerdown", (e) => e.preventDefault()); // keep the keyboard open
+    b.addEventListener("click", (e) => {
+      e.preventDefault();
+      if (kind === "run") return runCommand("python.runFile");
+      send(kind, value);
+    });
+    bar.append(b);
+  }
+  $("sb-keys").addEventListener("click", () => runCommand("toggle.keybar"));
+
+  const vv = window.visualViewport;
+  const update = () => {
+    const height = vv ? vv.height : innerHeight;
+    const keyboardOpen = vv ? innerHeight - vv.height > 120 : false;
+    const mode = settings.get("workbench.keybar");
+    const show = mode === "always" || (mode === "auto" && keyboardOpen);
+    bar.hidden = !show;
+    app.classList.toggle("keybar-on", show);
+    app.style.setProperty("--app-height", `${height}px`);
+    app.style.top = vv ? `${vv.offsetTop}px` : "0";
+  };
+  vv?.addEventListener("resize", update);
+  vv?.addEventListener("scroll", update);
+  settings.onChange((k) => k === "workbench.keybar" && update());
+  update();
+}
+
+boot().catch((e) => {
+  console.error(e);
+  document.body.append(el("pre", { style: { color: "#f88", padding: "20px", position: "fixed", inset: "0", zIndex: 999, background: "#181818", whiteSpace: "pre-wrap" } }, `PyCode failed to start:\n${e.stack ?? e}`));
+});

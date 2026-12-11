@@ -1,0 +1,5 @@
+node_modules
+dist
+.wheel-cache
+public/pyodide
+.DS_Store

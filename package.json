@@ -1,0 +1,24 @@
+{
+  "name": "ipad-code",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "prepare-runtime": "node scripts/prepare-runtime.mjs",
+    "dev": "npm run prepare-runtime && vite",
+    "build": "npm run prepare-runtime && vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "vite": "^8.4.2"
+  },
+  "dependencies": {
+    "@vscode/codicons": "^0.0.46-24",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-web-links": "^0.12.0",
+    "@xterm/xterm": "^6.0.0",
+    "fflate": "^0.8.4",
+    "monaco-editor": "^0.58.0",
+    "pyodide": "^314.0.8"
+  }
+}
