@@ -80,7 +80,13 @@ export class TerminalView {
       this.tail = i >= 0 ? text.slice(i + 1) : (this.tail ?? "") + text;
     };
     python.addEventListener("out", (e) => (track(e.detail.text), this.write(e.detail.text)));
-    python.addEventListener("err", (e) => (track(e.detail.text), this.write(C.red + e.detail.text + C.reset)));
+    python.addEventListener("err", (e) => {
+      const text = e.detail.text;
+      track(text);
+      // prompts of a remote interactive interpreter arrive on stderr: keep them uncolored
+      if (/^((>>> |\.\.\. )+)$/.test(text)) this.write(text);
+      else this.write(C.red + text + C.reset);
+    });
     python.addEventListener("info", (e) => this.write(C.gray + e.detail.text + C.reset + "\n"));
     python.addEventListener("stdin", () => {
       this.line = "";
@@ -113,7 +119,8 @@ export class TerminalView {
   }
 
   shellPrompt() {
-    return `${C.green}${vfs.ws}${C.reset} ${C.blue}~/project${C.reset} $ `;
+    const where = python.isRemote ? `${C.magenta}${python.remote.host || "computer"}${C.reset}:` : "";
+    return `${where}${C.green}${vfs.ws}${C.reset} ${C.blue}~/project${C.reset} $ `;
   }
   showPrompt(p = null) {
     this.prompt = p ?? (this.mode === "repl" ? ">>> " : this.shellPrompt());
@@ -175,6 +182,10 @@ export class TerminalView {
         this.prompt = this.mode === "repl" ? ">>> " : this.shellPrompt();
         return this.showPrompt(this.prompt);
       case "\x04": // Ctrl+D
+        if (this.mode === "program" && python.isRemote && !this.line) {
+          this.term.write("\r\n");
+          return python.sendEOF();
+        }
         if (this.mode === "repl" && !this.line) {
           this.term.write("\r\n");
           this.mode = "shell";
@@ -237,6 +248,7 @@ export class TerminalView {
 
   insert(text) {
     if (!text) return;
+    if (this.mode === "program" && !this.line) this.prompt = (this.tail ?? "").replace(/\x1b\[[0-9;]*m/g, "");
     this.line = this.line.slice(0, this.cursor) + text + this.line.slice(this.cursor);
     this.cursor += text.length;
     if (this.cursor === this.line.length && this.mode !== "shell") this.term.write(text);
@@ -443,11 +455,27 @@ export class TerminalView {
   }
 
   startRepl() {
+    if (python.isRemote) return this.startRemoteRepl();
     this.mode = "repl";
     python.ready?.then(() => {});
     this.write(`${C.gray}Python ${python.version || ""} (Pyodide) — interactive shell. Type exit() or press Ctrl+D to leave.${C.reset}\n`);
     this.hIndex = this.replHistory.length;
     this.showPrompt(">>> ");
+  }
+
+  /** Interactive Python on the computer: a real `python -i` process. */
+  async startRemoteRepl() {
+    this.write(`${C.gray}Python ${python.version || ""} on ${python.remote.host || "the computer"} — interactive shell. Type exit() or press Ctrl+D to leave.${C.reset}\n`);
+    this.mode = "program";
+    this.onRunState?.(true);
+    try {
+      await python.runRepl();
+    } catch (e) {
+      this.write(`${C.red}${e.message}${C.reset}\n`);
+    }
+    this.onRunState?.(false);
+    this.mode = "shell";
+    this.showPrompt();
   }
 
   /** Runs a file like the VS Code ▶ button does: shows the command, runs, then returns to the prompt. */
@@ -456,7 +484,7 @@ export class TerminalView {
     if (settings.get("python.terminal.clearBeforeRun") && !this.runningFromShell) this.term.clear();
     if (!this.runningFromShell) {
       // the user pressed Run: echo the command like VS Code does
-      this.term.write("\r\x1b[2K" + this.shellPrompt() + `${C.yellow}python${C.reset} ${path}${args.length ? " " + args.join(" ") : ""}\r\n`);
+      this.term.write("\r\x1b[2K" + this.shellPrompt() + `${C.yellow}python${C.reset} ${path}${args.length ? " " + args.join(" ") : ""}${python.isRemote ? `  ${C.gray}[on ${python.remote.host || "computer"}]${C.reset}` : ""}\r\n`);
     }
     this.mode = "program";
     this.onRunState?.(true);
@@ -467,8 +495,8 @@ export class TerminalView {
       this.write(`${C.red}${e.message}${C.reset}\n`);
     }
     this.onRunState?.(false);
-    if (res.code && res.code !== 130) this.write(`${C.gray}[exit code ${res.code}]${C.reset}\n`);
-    if (interactive) {
+    if (res.code && res.code !== 130 && res.code !== -2) this.write(`${C.gray}[exit code ${res.code}]${C.reset}\n`);
+    if (interactive && !python.isRemote) {
       this.mode = "repl";
       this.showPrompt(">>> ");
       return;

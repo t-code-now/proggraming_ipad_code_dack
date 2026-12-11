@@ -113,6 +113,40 @@ class VFS extends EventTarget {
     await this.setWorkspaces(list.length ? list : ["default"]);
   }
 
+  /** All files of any workspace, straight from IndexedDB (used for backups). */
+  async readWorkspace(ws) {
+    if (ws === this.ws) {
+      await this.flush();
+    }
+    const d = await db();
+    return req(d.transaction("files").objectStore("files").index("ws").getAll(ws));
+  }
+
+  /** Writes files into any workspace (used for restoring backups). */
+  async writeWorkspace(ws, files) {
+    if (ws === this.ws) {
+      for (const f of files) this.write(f.path, f.value);
+      return;
+    }
+    const d = await db();
+    const tx = d.transaction("files", "readwrite");
+    const store = tx.objectStore("files");
+    const dirs = new Set();
+    for (const f of files) {
+      let dir = dirname(f.path);
+      while (dir) {
+        dirs.add(dir);
+        dir = dirname(dir);
+      }
+      const node = typeof f.value === "string" ? { type: "file", content: f.value } : { type: "file", data: f.value };
+      store.put({ key: `${ws}\u0000${f.path}`, ws, path: f.path, mtime: Date.now(), ...node });
+    }
+    for (const dir of dirs) store.put({ key: `${ws}\u0000${dir}`, ws, path: dir, type: "dir", mtime: Date.now() });
+    await new Promise((r, j) => ((tx.oncomplete = r), (tx.onerror = () => j(tx.error))));
+    const list = await this.workspaces();
+    if (!list.includes(ws)) await this.setWorkspaces([...list, ws]);
+  }
+
   emit(type, detail = {}) {
     this.dispatchEvent(new CustomEvent(type, { detail }));
     if (type !== "change") this.dispatchEvent(new CustomEvent("change", { detail: { type, ...detail } }));

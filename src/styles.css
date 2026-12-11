@@ -874,10 +874,16 @@ textarea:focus {
 .sb-item:hover {
   background: rgba(255, 255, 255, 0.12);
 }
-#sb-python {
+#sb-remote {
   background: var(--accent);
   color: #fff;
   padding: 0 10px;
+}
+#sb-remote.remote-on {
+  background: #16825d;
+}
+#sb-remote.remote-off {
+  background: #c72e0f;
 }
 
 /* ---------- Quick input (command palette) ---------- */

@@ -16,6 +16,7 @@ import { SearchView, PackagesView, SettingsView, ProblemsView, PlotsView } from 
 import { SAMPLE_PROJECT } from "./sample.js";
 import { registerServiceWorker } from "./sw-register.js";
 import { shareMenu, readShareLink, clearShareHash } from "./share.js";
+import { requestPersistentStorage, backupAll, restoreBackup, installBackupReminder, showStorage } from "./backup.js";
 
 const $ = (id) => document.getElementById(id);
 const app = $("app");
@@ -25,6 +26,7 @@ async function boot() {
   if (await registerServiceWorker()) return;
 
   await vfs.init();
+  requestPersistentStorage();
   if (!vfs.nodes.size && !state.get("seeded", false)) {
     for (const [p, c] of Object.entries(SAMPLE_PROJECT)) vfs.write(p, c);
     state.set("seeded", true);
@@ -228,15 +230,134 @@ async function boot() {
   };
 
   const sbPython = $("sb-python");
+  const sbRemote = $("sb-remote");
   const renderPython = () => {
     const st = python.status;
     sbPython.innerHTML = "";
+    const where = python.isRemote ? python.remote.host || "computer" : "Pyodide";
     if (st === "loading") sbPython.append(icon("loading", "codicon-modifier-spin"), " Python loading…");
-    else if (st === "error") sbPython.append(icon("error"), " Python failed");
-    else sbPython.append(icon(st === "running" ? "sync" : "python", st === "running" ? "codicon-modifier-spin" : ""), ` ${python.version || "3"} (Pyodide)`);
+    else if (st === "connecting") sbPython.append(icon("loading", "codicon-modifier-spin"), " Connecting…");
+    else if (st === "error" || st === "off") sbPython.append(icon(python.isRemote ? "debug-disconnect" : "error"), python.isRemote ? " Not connected" : " Python failed");
+    else sbPython.append(icon(st === "running" ? "sync" : "python", st === "running" ? "codicon-modifier-spin" : ""), ` ${python.version || "3"} (${where})`);
+    sbRemote.innerHTML = "";
+    const connected = python.remote.status === "ready" || python.remote.status === "running";
+    sbRemote.className = `sb-item${python.isRemote ? (connected ? " remote-on" : " remote-off") : ""}`;
+    sbRemote.append(icon("remote"), python.isRemote ? ` ${python.remote.host || "Computer"}` : " iPad");
+    terminal.refreshPrompt?.();
   };
   python.addEventListener("status", renderPython);
+  python.addEventListener("connection", renderPython);
+  python.addEventListener("target", () => {
+    renderPython();
+    if (terminal.mode === "shell") {
+      terminal.term.write("\r\x1b[2K");
+      terminal.write(python.isRemote ? `\x1b[90mPython now runs on your computer${python.remote.host ? ` (${python.remote.host})` : ""}.\x1b[0m\n` : "\x1b[90mPython now runs on this iPad.\x1b[0m\n");
+      terminal.showPrompt();
+    }
+    packages.refreshSoon();
+  });
+  python.remote.addEventListener("connection", (e) => {
+    if (e.detail.connected && python.isRemote && terminal.mode === "shell") {
+      terminal.term.write("\r\x1b[2K");
+      terminal.write(`\x1b[32mConnected to ${e.detail.host} — Python ${e.detail.version} (${e.detail.platform})\x1b[0m\n`);
+      terminal.showPrompt();
+    }
+  });
   renderPython();
+  sbRemote.addEventListener("click", () => runCommand("remote.showMenu"));
+
+  registerCommand("remote.showMenu", "Remote: Choose Where Python Runs…", async () => {
+    const cfg = python.remote.config;
+    const info = python.remote.connectionInfo();
+    const items = [
+      { id: "local", label: "Run on this iPad (Pyodide)", description: python.isRemote ? "" : "current — offline, instant", icon: "device-mobile" },
+    ];
+    if (cfg)
+      items.push({
+        id: "remote",
+        label: `Run on computer${info.host ? `: ${info.host}` : ""}`,
+        description: `${!python.isRemote ? "" : "current — "}${info.connected ? `connected, Python ${info.version}` : info.status === "connecting" ? "connecting…" : "not connected"}`,
+        icon: "vm",
+      });
+    items.push({ separator: true }, { id: "connect", label: cfg ? "Connect to a Different Computer…" : "Connect to a Computer…", icon: "plug" });
+    if (cfg) items.push({ id: "reconnect", label: "Reconnect", icon: "refresh" }, { id: "forget", label: "Forget This Computer", icon: "trash" });
+    items.push({ id: "help", label: "How to Set Up Your Computer…", icon: "question" });
+    const r = await quickPick({ placeholder: "Where should Python run?", items });
+    if (!r) return;
+    if (r.id === "local") python.setTarget("local");
+    else if (r.id === "remote") {
+      python.setTarget("remote");
+      python.remote.connect().catch(() => {});
+    } else if (r.id === "connect") runCommand("remote.connect");
+    else if (r.id === "reconnect") {
+      python.remote.disconnect();
+      python.remote.connect().catch((e) => notify(e.message, { type: "error" }));
+    } else if (r.id === "forget") {
+      python.remote.forget();
+      python.setTarget("local");
+    } else if (r.id === "help") runCommand("remote.help");
+  });
+  registerCommand("remote.connect", "Remote: Connect to a Computer…", async () => {
+    const url = await prompt({
+      placeholder: "Server address, e.g. wss://xxxx.trycloudflare.com",
+      value: python.remote.config?.url ?? "",
+      prompt: "Paste the address the PyCode server printed on your computer",
+      validate: (v) => (!v.trim() ? "Enter the server address" : null),
+    });
+    if (!url) return;
+    const token = await prompt({ placeholder: "Token", value: "", prompt: "Paste the token the server printed", validate: (v) => (!v.trim() ? "Enter the token" : null) });
+    if (!token) return;
+    await connectRemote(url, token);
+  });
+  registerCommand("remote.useLocal", "Remote: Run Python on This iPad", () => python.setTarget("local"));
+  registerCommand("remote.useRemote", "Remote: Run Python on the Computer", () => {
+    if (!python.remote.config) return runCommand("remote.connect");
+    python.setTarget("remote");
+  });
+  registerCommand("remote.help", "Remote: How to Set Up Your Computer", () => {
+    showPanel("terminal");
+    terminal.term.write("\r\x1b[2K");
+    terminal.write(
+      [
+        "\x1b[1mRun your code on a computer (any library: PyTorch, TensorFlow, GPU…)\x1b[0m",
+        "1. On the computer, install Python 3.9+ and cloudflared:",
+        "     macOS:   brew install cloudflared",
+        "     Windows: winget install --id Cloudflare.cloudflared",
+        "2. Download server/pycode_server.py from the PyCode GitHub repository and run:",
+        "     python pycode_server.py",
+        "3. It prints a link — open it on this iPad (AirDrop/Messages/Mail it to yourself).",
+        "   Or use the address + token with 'Connect to a Computer…'.",
+        "Editing stays on the iPad (no lag); only program output travels over the connection.",
+        "",
+      ].join("\n"),
+    );
+    terminal.showPrompt();
+  });
+
+  async function connectRemote(url, token) {
+    notify("Connecting to your computer…", { timeout: 2500 });
+    try {
+      await python.remote.configure(url, token);
+      python.setTarget("remote");
+      notify(`Connected to ${python.remote.host}. Python ${python.remote.version} will run your code.`, {
+        actions: [{ label: "Switch back to iPad", run: () => python.setTarget("local") }],
+        timeout: 7000,
+      });
+    } catch (e) {
+      notify(`Could not connect: ${e.message}. Make sure pycode_server.py is running on the computer.`, { type: "error", timeout: 10000 });
+    }
+  }
+  // pairing link printed by the server: …/#remote=wss://…&token=…
+  const pairFromHash = async () => {
+    const m = location.hash.match(/[#&]remote=([^&]+)&token=([^&]+)/);
+    if (!m) return;
+    history.replaceState(null, "", location.pathname + location.search);
+    const url = decodeURIComponent(m[1]);
+    if (await confirmDialog(`Run your code on the computer at ${url.replace(/^wss?:\/\//, "")}?`, "Connect")) await connectRemote(url, decodeURIComponent(m[2]));
+  };
+  window.addEventListener("hashchange", pairFromHash);
+  setTimeout(pairFromHash, 300);
+
   sbPython.addEventListener("click", (e) => {
     const r = sbPython.getBoundingClientRect();
     contextMenu(r.left, r.top - 120, [
@@ -307,6 +428,12 @@ async function boot() {
       { label: "Switch Workspace…", run: () => runCommand("workbench.switchWorkspace") },
       { label: "Import Project (.zip)…", run: () => runCommand("workbench.importZip") },
       { label: "Export Project (.zip)", run: () => runCommand("workbench.exportZip") },
+      "-",
+      { label: "Back Up All to Files / iCloud…", run: () => runCommand("workbench.backupAll") },
+      { label: "Restore from Backup…", run: () => runCommand("workbench.restoreBackup") },
+      { label: "Storage Info", run: () => runCommand("workbench.storageInfo") },
+      "-",
+      { label: "Run Python on: iPad / Computer…", run: () => runCommand("remote.showMenu") },
       "-",
       { label: "Command Palette…", key: "CtrlCmd+Shift+P", run: () => runCommand("workbench.action.showCommands") },
       { label: "Settings", key: "CtrlCmd+,", run: () => showView("settings") },
@@ -386,6 +513,12 @@ async function boot() {
     const cur = settings.get("workbench.keybar");
     settings.set("workbench.keybar", cur === "always" ? "never" : "always");
   });
+
+  // Backup / storage
+  registerCommand("workbench.backupAll", "Backup: Back Up All Workspaces to Files / iCloud…", () => backupAll());
+  registerCommand("workbench.restoreBackup", "Backup: Restore from Backup…", () => restoreBackup(() => runCommand("workbench.switchWorkspace")));
+  registerCommand("workbench.storageInfo", "Backup: Show Storage Info", () => showStorage());
+  installBackupReminder();
 
   // Sharing
   const modelText = (p) => monaco.editor.getModel(uriFor(p))?.getValue();
@@ -575,7 +708,7 @@ async function boot() {
   }
 
   installKeybindings({});
-  window.__pycode = { editors, python, lsp, monaco, vfs, terminal };
+  window.__pycode = { editors, python, lsp, monaco, vfs, terminal, runBackup: backupAll, runRestore: () => restoreBackup() };
 
   /* ---------------- extra keys bar ---------------- */
   setupKeybar(terminal);

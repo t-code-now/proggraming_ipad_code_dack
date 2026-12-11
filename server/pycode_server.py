@@ -71,7 +71,11 @@ def show(*args, **kwargs):
 
 # runs before the user's program: show remaining figures at exit (like the iPad runtime)
 SITE_CUSTOMIZE = '''
-import atexit, sys
+import atexit, sys, signal
+try:  # make Stop (Ctrl+C) raise KeyboardInterrupt even if the server was started in the background
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+except (ValueError, OSError):
+    pass
 def _pycode_show_figures():
     plt = sys.modules.get("matplotlib.pyplot")
     if plt is not None and plt.get_fignums():
@@ -217,6 +221,7 @@ def missing_imports(code_by_file, project: Path, python: str):
 
 
 TRACE_RE = re.compile(r'File "([^"]+)", line (\d+)')
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 class Session:
@@ -230,6 +235,8 @@ class Session:
         (self.helper_dir / "pycode_mpl.py").write_text(MPL_BACKEND)
         (self.helper_dir / "sitecustomize.py").write_text(SITE_CUSTOMIZE)
         self.project = None
+        self.starting = False
+        self.stdin_queue = []
 
     def project_dir(self, workspace):
         name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", workspace or "default").strip(". ") or "default"
@@ -258,7 +265,8 @@ class Session:
         for dirpath, dirnames, filenames in os.walk(self.project):
             dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".")]
             for fn in filenames:
-                yield Path(dirpath) / fn
+                if not fn.startswith(".pycode"):
+                    yield Path(dirpath) / fn
 
     async def sync_back(self, since):
         listing, changed, total = [], [], 0
@@ -319,8 +327,10 @@ class Session:
     async def emit_text(self, kind, text):
         if not text:
             return
+        if self.project:
+            text = text.replace(str(self.project) + os.sep, "")
         if kind == "err":
-            self.stderr_tail = (self.stderr_tail + text)[-20000:]
+            self.stderr_tail = (self.stderr_tail + ANSI_RE.sub("", text))[-20000:]
         await self.ws.send({"type": kind, "text": text})
 
     async def run_process(self, cmd, cwd, msg_id, report_errors=True):
@@ -334,25 +344,31 @@ class Session:
         self.proc = await asyncio.create_subprocess_exec(
             *cmd, cwd=str(cwd), env=self.env(),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **kwargs)
+        self.starting = False
+        for data, eof in self.stdin_queue:
+            self.write_stdin(data, eof)
+        self.stdin_queue.clear()
         await asyncio.gather(self.stream(self.proc.stdout, "out"), self.stream(self.proc.stderr, "err"))
         code = await self.proc.wait()
         self.proc = None
         if report_errors and code not in (0, None):
-            self.report_error()
+            await self.report_error()
         return code, int((time.time() - start) * 1000)
 
-    def report_error(self):
+    async def report_error(self):
         tail = self.stderr_tail
         if "Traceback" not in tail and "Error" not in tail:
             return
         hits = [(f, int(l)) for f, l in TRACE_RE.findall(tail)]
         for f, line in reversed(hits):
             try:
-                rel = Path(f).resolve().relative_to(self.project).as_posix()
+                p = Path(f)
+                p = (self.project / p) if not p.is_absolute() else p
+                rel = p.resolve().relative_to(self.project).as_posix()
             except (ValueError, OSError):
                 continue
             last = [l for l in tail.strip().splitlines() if l.strip()][-1]
-            asyncio.ensure_future(self.ws.send({"type": "error", "file": rel, "line": line, "col": 1, "message": last.strip()}))
+            await self.ws.send({"type": "error", "file": rel, "line": line, "col": 1, "message": last.strip()})
             return
 
     async def pip(self, pip_args, msg_id=None):
@@ -364,9 +380,20 @@ class Session:
     async def handle(self, msg):
         t = msg.get("type")
         mid = msg.get("id")
+        if t in ("run", "repl"):
+            self.starting = True
+            self.stdin_queue.clear()
         if t == "run":
             self.write_files(msg)
             path = safe_join(self.project, msg["path"])
+            req = self.project / "requirements.txt"
+            if req.exists():
+                digest = hashlib.sha256(req.read_bytes()).hexdigest()
+                marker = self.project / ".pycode-requirements"
+                if not marker.exists() or marker.read_text() != digest:
+                    await self.ws.send({"type": "info", "text": "Installing requirements.txt…"})
+                    if await self.pip(["install", "-r", "requirements.txt"]) == 0:
+                        marker.write_text(digest)
             if msg.get("autoInstall", True):
                 code_by_file = {f.relative_to(self.project).as_posix(): f.read_text("utf-8", "replace") for f in self.walk() if f.suffix == ".py"}
                 missing = missing_imports(code_by_file, self.project, self.args.python)
@@ -398,6 +425,9 @@ class Session:
             await self.ws.send({"type": "done", "id": mid, "text": out.stdout.strip()})
 
     def write_stdin(self, data: bytes, eof=False):
+        if self.starting and not self.proc:
+            self.stdin_queue.append((data, eof))
+            return
         if self.proc and self.proc.stdin and not self.proc.stdin.is_closing():
             if data:
                 self.proc.stdin.write(data)
