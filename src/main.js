@@ -299,12 +299,15 @@ async function boot() {
   });
   registerCommand("remote.connect", "Remote: Connect to a Computer…", async () => {
     const url = await prompt({
-      placeholder: "Server address, e.g. wss://xxxx.trycloudflare.com",
+      placeholder: "Pairing link or server address (wss://xxxx.trycloudflare.com)",
       value: python.remote.config?.url ?? "",
-      prompt: "Paste the address the PyCode server printed on your computer",
-      validate: (v) => (!v.trim() ? "Enter the server address" : null),
+      prompt: "Paste the pairing link (or just the address) the PyCode server printed on your computer",
+      validate: (v) => (!v.trim() ? "Enter the pairing link or server address" : null),
     });
     if (!url) return;
+    // the whole pairing link pasted: …#remote=<url>&token=<token>
+    const link = url.match(/[#&?]remote=([^&\s]+)&token=([^&\s]+)/);
+    if (link) return connectRemote(decodeURIComponent(link[1]), decodeURIComponent(link[2]));
     const token = await prompt({ placeholder: "Token", value: "", prompt: "Paste the token the server printed", validate: (v) => (!v.trim() ? "Enter the token" : null) });
     if (!token) return;
     await connectRemote(url, token);
