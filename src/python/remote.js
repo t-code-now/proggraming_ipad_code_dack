@@ -66,7 +66,11 @@ export class RemoteRuntime extends EventTarget {
     this.seq = 0;
     try {
       this.config = JSON.parse(localStorage.getItem(KEY) || "null");
-      if (this.config) this.config.url = normalizeServerUrl(this.config.url); // repair a bad saved address
+      if (this.config) {
+        // repair a bad saved address, or a pairing link pasted into the token box
+        this.config.token = tokenFromLink(this.config.token) ?? tokenFromLink(this.config.url) ?? this.config.token;
+        this.config.url = normalizeServerUrl(this.config.url);
+      }
     } catch {
       this.config = null;
     }
@@ -85,7 +89,7 @@ export class RemoteRuntime extends EventTarget {
   }
 
   configure(url, token) {
-    this.config = { url: normalizeServerUrl(url), token: tokenFromLink(url) ?? String(token).replace(/\s+/g, "") };
+    this.config = { url: normalizeServerUrl(url), token: tokenFromLink(url) ?? tokenFromLink(token) ?? String(token).replace(/\s+/g, "") };
     localStorage.setItem(KEY, JSON.stringify(this.config));
     this.disconnect();
     return this.connect();
