@@ -525,8 +525,26 @@ def load_token(new=False):
     return f.read_text().strip()
 
 
-async def start_tunnel(port):
+def find_cloudflared():
     exe = shutil.which("cloudflared")
+    if exe:
+        return exe
+    # A terminal opened before installing (e.g. winget) has a stale PATH: look in the usual places.
+    candidates = []
+    for var in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        base = os.environ.get(var)
+        if base:
+            candidates += [Path(base) / "cloudflared" / "cloudflared.exe",
+                           Path(base) / "Microsoft" / "WinGet" / "Links" / "cloudflared.exe"]
+    candidates += [Path("/opt/homebrew/bin/cloudflared"), Path("/usr/local/bin/cloudflared")]
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return None
+
+
+async def start_tunnel(port):
+    exe = find_cloudflared()
     if not exe:
         return None, None
     proc = await asyncio.create_subprocess_exec(
