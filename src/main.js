@@ -15,7 +15,7 @@ import { installPythonLanguageFeatures, lsp, formatDocument, goToDefinition, fin
 import { SearchView, PackagesView, SettingsView, ProblemsView, PlotsView } from "./views.js";
 import { SAMPLE_PROJECT } from "./sample.js";
 import { registerServiceWorker } from "./sw-register.js";
-import { isNativeApp, NATIVE_TOKEN, NATIVE_URL } from "./native.js";
+import { isNativeApp, NATIVE_TOKEN, NATIVE_URL, isSelfTest, nativeLog } from "./native.js";
 import { shareMenu, readShareLink, clearShareHash } from "./share.js";
 import { requestPersistentStorage, backupAll, restoreBackup, installBackupReminder, showStorage } from "./backup.js";
 
@@ -740,6 +740,7 @@ async function boot() {
   app.classList.remove("booting");
   importShared();
   setTimeout(() => terminal.refit(), 100);
+  if (isSelfTest) selfTest();
 
   // save before the app goes to the background (iPadOS may kill it)
   document.addEventListener("visibilitychange", () => {
@@ -818,3 +819,22 @@ boot().catch((e) => {
   console.error(e);
   document.body.append(el("pre", { style: { color: "#f88", padding: "20px", position: "fixed", inset: "0", zIndex: 999, background: "#181818", whiteSpace: "pre-wrap" } }, `PyCode failed to start:\n${e.stack ?? e}`));
 });
+
+/** Started by the iPad app with "-selftest 1" (CI on a simulator): checks Pyodide inside the app. */
+async function selfTest() {
+  const rt = python.local;
+  const outText = [];
+  for (const t of ["out", "err"]) rt.addEventListener(t, (e) => outText.push(e.detail.text));
+  const timeout = (ms, what) => new Promise((_, rej) => setTimeout(() => rej(new Error(`timeout: ${what}`)), ms));
+  try {
+    nativeLog("selftest: starting Pyodide");
+    await Promise.race([rt.status === "off" || rt.status === "error" ? rt.start() : rt.ready, timeout(180000, "Pyodide start")]);
+    nativeLog("selftest: Pyodide ready", rt.version, "isolated:", rt.isolated);
+    await Promise.race([rt.replLine('import sys; print("PYODIDE_OK", sys.version.split()[0])'), timeout(60000, "print")]);
+    await Promise.race([rt.replLine('import numpy; print("NUMPY_OK", numpy.__version__)'), timeout(180000, "numpy")]);
+  } catch (e) {
+    nativeLog("selftest: FAIL", e);
+  }
+  nativeLog("selftest: output:", outText.join(""));
+  nativeLog("selftest: done");
+}

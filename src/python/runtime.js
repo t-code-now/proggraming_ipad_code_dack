@@ -1,6 +1,7 @@
 // Main-thread side of the Python runtime: owns the execution worker, stdin and interrupt.
 import PyWorker from "./py.worker.js?worker";
 import { vfs, looksText } from "../vfs.js";
+import { nativeLog } from "../native.js";
 
 export class LocalRuntime extends EventTarget {
   constructor() {
@@ -27,11 +28,18 @@ export class LocalRuntime extends EventTarget {
       this._readyResolve = resolve;
       this._readyReject = reject;
     });
+    this.ready.catch(() => {});  // failures are reported through "err"/"status"
     this.worker.onmessage = (e) => this.onMessage(e.data);
     this.worker.onerror = (e) => {
+      e.preventDefault?.();
+      const where = e.filename ? ` (${e.filename.split("/").pop()}:${e.lineno})` : "";
+      const why = e.message || "the worker could not start or ran out of memory";
+      nativeLog("pyodide worker error:", why + where);
       this.setStatus("error");
-      this.emit("err", { text: `\n[Python worker crashed: ${e.message ?? "unknown error"}]\n` });
+      this._readyReject?.(new Error(why));
+      this.emit("err", { text: `\n[Python worker crashed: ${why}${where}]\n` });
     };
+    this.worker.onmessageerror = (e) => nativeLog("pyodide worker messageerror", String(e.data));
     const msg = { type: "init" };
     if (this.isolated) {
       this.ctrlBuf = new SharedArrayBuffer(8);
@@ -54,6 +62,7 @@ export class LocalRuntime extends EventTarget {
         this._readyResolve();
         break;
       case "fatal":
+        nativeLog("pyodide fatal:", m.text);
         this.setStatus("error");
         this._readyReject(new Error(m.text));
         this.emit("err", { text: `Failed to start Python: ${m.text}\n` });

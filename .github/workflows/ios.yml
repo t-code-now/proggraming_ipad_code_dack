@@ -121,7 +121,7 @@ jobs:
           xcrun simctl boot "$DEVICE"
           xcrun simctl bootstatus "$DEVICE" -b
           xcrun simctl install "$DEVICE" build-sim/Build/Products/Debug-iphonesimulator/PyCode.app
-          xcrun simctl launch "$DEVICE" com.pycode.ipad
+          xcrun simctl launch "$DEVICE" com.pycode.ipad -selftest 1
           ok=""
           for i in $(seq 1 120); do
             if curl -fsS -o /tmp/index.html http://127.0.0.1:8765/; then ok=1; break; fi
@@ -139,3 +139,12 @@ jobs:
           curl -fsS -D - -o /dev/null http://127.0.0.1:8765/ | grep -i "cross-origin-embedder-policy"
           echo "Python started and is serving the interface."
           ls "$DATA/Documents"
+          # the app's web interface runs a self-test of Pyodide (see selfTest in src/main.js)
+          LOG="$DATA/Documents/.pycode-web.log"
+          for i in $(seq 1 300); do
+            grep -q "selftest: done" "$LOG" 2>/dev/null && break
+            sleep 1
+          done
+          echo "----- web log -----"; cat "$LOG" || true
+          grep -q "PYODIDE_OK" "$LOG" || { echo "::error::Pyodide did not run inside the app"; exit 1; }
+          grep -q "NUMPY_OK" "$LOG" || { echo "::error::numpy did not load in Pyodide inside the app"; exit 1; }

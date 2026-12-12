@@ -198,6 +198,7 @@ static void RunPython(NSString *token) {
 
 - (void)loadApp {
     NSString *s = [NSString stringWithFormat:@"http://127.0.0.1:%d/?native=%@", kPort, self.token];
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"selftest"]) s = [s stringByAppendingString:@"&selftest=1"];
     [self.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:s]]];
 }
 

@@ -3,6 +3,61 @@
 import { LocalRuntime } from "./runtime.js";
 import { RemoteRuntime } from "./remote.js";
 import { isNativeApp, NATIVE_TOKEN, NATIVE_URL } from "../native.js";
+import { vfs } from "../vfs.js";
+import { PYODIDE_BASE } from "./pyodide-loader.js";
+
+// iOS can't load compiled extension modules that weren't built for it, so in the app a file
+// that imports one of Pyodide's compiled packages (numpy, pandas, matplotlib…) runs in Pyodide.
+let compiledModules = null;
+async function pyodideCompiledModules() {
+  if (!compiledModules) {
+    compiledModules = fetch(`${PYODIDE_BASE}pyodide-lock.json`)
+      .then((r) => r.json())
+      .then((lock) => {
+        const set = new Set();
+        for (const pkg of Object.values(lock.packages))
+          if (!/none-any\.whl$/.test(pkg.file_name)) for (const m of pkg.imports ?? []) set.add(m);
+        return set;
+      })
+      .catch(() => new Set(["numpy", "pandas", "matplotlib", "scipy", "sklearn", "PIL"]));
+  }
+  return compiledModules;
+}
+
+function importsOf(code) {
+  const names = new Set();
+  for (const m of code.matchAll(/^[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import|import[ \t]+([\w., \t]+))/gm)) {
+    for (const part of (m[1] ?? m[2]).split(",")) {
+      const name = part.trim().split(/\s+/)[0];
+      if (name && !name.startsWith(".")) names.add(name);
+    }
+  }
+  return names;
+}
+
+/** Compiled Pyodide packages imported by the entry file or the project modules it imports. */
+async function compiledImportsOf(entry) {
+  const compiled = await pyodideCompiledModules();
+  const found = new Set();
+  const seen = new Set();
+  const queue = [entry];
+  while (queue.length) {
+    const path = queue.pop();
+    if (seen.has(path) || !vfs.exists(path)) continue;
+    seen.add(path);
+    const code = vfs.read(path);
+    if (typeof code !== "string") continue;
+    const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
+    for (const name of importsOf(code)) {
+      const parts = name.split(".");
+      const local = [`${parts.join("/")}.py`, `${parts.join("/")}/__init__.py`, `${dir}${parts.join("/")}.py`, `${dir}${parts[0]}.py`, `${parts[0]}.py`];
+      const hit = local.find((p) => vfs.exists(p));
+      if (hit) queue.push(hit);
+      else if (compiled.has(parts[0])) found.add(parts[0]);
+    }
+  }
+  return [...found];
+}
 
 const EVENTS = ["out", "err", "info", "image", "error", "stdin"];
 
@@ -28,7 +83,7 @@ class Runner extends EventTarget {
     this.remote.addEventListener("connection", (e) => this.dispatchEvent(new CustomEvent("connection", { detail: e.detail })));
   }
   get active() {
-    return this.target === "remote" ? this.remote : this.local;
+    return this.override ?? (this.target === "remote" ? this.remote : this.local);
   }
   get isRemote() {
     return this.target === "remote";
@@ -64,8 +119,22 @@ class Runner extends EventTarget {
     if (!isNativeApp || this.target === "local") this.local.start();
     if (this.remote.config) this.remote.connect();
   }
-  run(...a) {
-    return this.active.run(...a);
+  async run(path, ...rest) {
+    if (isNativeApp && this.isRemote && !this.override) {
+      const need = await compiledImportsOf(path).catch(() => []);
+      if (need.length) {
+        this.override = this.local;
+        this.dispatchEvent(new CustomEvent("info", { detail: { text: `${need.join(", ")} need${need.length > 1 ? "" : "s"} compiled code that iOS can't load natively, so this file runs in Pyodide.` } }));
+        this.dispatchEvent(new CustomEvent("status", { detail: { status: this.local.status } }));
+        try {
+          return await this.local.run(path, ...rest);
+        } finally {
+          this.override = null;
+          this.dispatchEvent(new CustomEvent("status", { detail: { status: this.status } }));
+        }
+      }
+    }
+    return this.active.run(path, ...rest);
   }
   replLine(...a) {
     return this.active.replLine(...a);

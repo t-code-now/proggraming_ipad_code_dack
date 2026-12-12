@@ -52,6 +52,7 @@ srv.log = log
 
 # ---------------------------------------------------------------- static files (the web app)
 WEBROOT = None
+DATA_DIR = None
 SECURITY_HEADERS = (
     b"Cross-Origin-Opener-Policy: same-origin\r\n"
     b"Cross-Origin-Embedder-Policy: require-corp\r\n"
@@ -79,6 +80,24 @@ async def app_handshake(reader, writer):
         writer.close()
         return None
     from urllib.parse import unquote, urlsplit
+    if method == "POST" and urlsplit(target).path == "/__log":
+        # diagnostics from the web interface (errors in workers etc.), kept in Documents
+        n = min(int(headers.get("content-length", "0") or 0), 256 * 1024)
+        body = await reader.readexactly(n) if n else b""
+        text = body.decode("utf-8", "replace")
+        log("web: " + text)
+        if DATA_DIR is not None:
+            try:
+                with open(DATA_DIR / ".pycode-web.log", "a", encoding="utf-8") as f:
+                    f.write(time.strftime("%H:%M:%S ") + text + "\n")
+            except OSError:
+                pass
+        writer.write(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        try:
+            await writer.drain()
+        finally:
+            writer.close()
+        return None
     rel = unquote(urlsplit(target).path).lstrip("/") or "index.html"
     root = WEBROOT.resolve()
     path = (root / rel).resolve()
@@ -498,13 +517,14 @@ def main_from_env():
 
 def main(webroot, data_dir, token, port=PORT):
     """Called by the app (on a background thread)."""
-    global WEBROOT
+    global WEBROOT, DATA_DIR
     try:
         threading.stack_size(16 * 1024 * 1024)  # iOS secondary threads default to 512 KB
     except (ValueError, RuntimeError):
         pass
     WEBROOT = Path(webroot)
     data = Path(data_dir)
+    DATA_DIR = data
     projects = data / "PyCodeProjects"
     projects.mkdir(parents=True, exist_ok=True)
     srv.CONFIG_DIR = data / ".pycode"
