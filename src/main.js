@@ -835,6 +835,26 @@ async function selfTest() {
   } catch (e) {
     nativeLog("selftest: FAIL", e);
   }
+  try {
+    await Promise.race([rt.pip(["pyfiglet"]), timeout(180000, "Pyodide pip")]);
+    await Promise.race([rt.replLine('import pyfiglet; print("PYODIDE_PIP_OK")'), timeout(60000, "pyfiglet")]);
+  } catch (e) {
+    nativeLog("selftest: Pyodide pip FAIL", e);
+  }
   nativeLog("selftest: output:", outText.join(""));
+  // native Python (the app's embedded server)
+  const nat = python.remote;
+  const natText = [];
+  for (const t of ["out", "err", "info"]) nat.addEventListener(t, (e) => natText.push(e.detail.text));
+  try {
+    if (nat.status !== "ready") await Promise.race([new Promise((r) => nat.addEventListener("status", () => nat.status === "ready" && r())), timeout(30000, "native connect")]);
+    await Promise.race([nat.pip(["six"]), timeout(180000, "native pip")]);
+    vfs.write("selftest_native.py", 'import six, sys\nprint("NATIVE_PIP_OK", sys.platform, six.__version__)\n');
+    await Promise.race([nat.run("selftest_native.py"), timeout(60000, "native run")]);
+    vfs.delete?.("selftest_native.py");
+  } catch (e) {
+    nativeLog("selftest: native FAIL", e);
+  }
+  nativeLog("selftest: native output:", natText.join(""));
   nativeLog("selftest: done");
 }
