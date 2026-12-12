@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#181818" />
+    <title>PyCode Terminal</title>
+  </head>
+  <body class="terminal-app">
+    <div id="pairing" hidden>
+      <h1><i class="codicon codicon-terminal"></i> PyCode Terminal</h1>
+      <p>A terminal on your computer (nvim + NvChad, git, Python, everything) on the iPad.</p>
+      <ol>
+        <li>On the computer, once: <code>python pycode_server.py --setup-nvchad</code></li>
+        <li>Start the server: <code>python pycode_server.py --lan</code><br /><small>--lan: on the same Wi-Fi the terminal connects directly, with almost no lag.</small></li>
+        <li>Copy the link it prints to this iPad (AirDrop / Messages / Mail) and paste it here:</li>
+      </ol>
+      <textarea id="pair-link" rows="3" placeholder="https://…#remote=wss://….trycloudflare.com&token=…" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+      <div class="pair-actions">
+        <button id="pair-connect" class="primary">Connect</button>
+        <button id="pair-cancel" hidden>Cancel</button>
+      </div>
+      <p id="pair-error" class="error" hidden></p>
+    </div>
+    <script type="module" src="/src/terminal-app.js"></script>
+  </body>
+</html>

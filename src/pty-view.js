@@ -3,7 +3,6 @@
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
-import { vfs } from "./vfs.js";
 
 const FONT = "Menlo, 'SF Mono', 'Symbols Nerd Font Mono', monospace";
 const THEME = {
@@ -47,8 +46,11 @@ async function openSocket(cfg, lan) {
 }
 
 export class PtyView {
-  constructor(getConfig) {
+  constructor(getConfig, { standalone = false, onHello = null, onSettings = null } = {}) {
     this.getConfig = getConfig; // () => { url, token, lan } of the paired computer, or null
+    this.standalone = standalone; // the terminal app: no close button, a "computer" button instead
+    this.onHello = onHello;
+    this.onSettings = onSettings;
     this.root = document.createElement("div");
     this.root.id = "ptyview";
     this.root.hidden = true;
@@ -61,7 +63,7 @@ export class PtyView {
         <button data-act="restart" title="New terminal"><i class="codicon codicon-refresh"></i></button>
         <button data-act="font-" title="Smaller text">A-</button>
         <button data-act="font+" title="Larger text">A+</button>
-        <button data-act="close" title="Close (the terminal keeps running until you reconnect)"><i class="codicon codicon-close"></i></button>
+        ${standalone ? `<button data-act="settings" title="Computer / pairing"><i class="codicon codicon-plug"></i></button>` : `<button data-act="close" title="Close (the terminal keeps running until you reconnect)"><i class="codicon codicon-close"></i></button>`}
       </div>
       <div class="pty-term"></div>
       <div class="pty-keys"></div>`;
@@ -86,6 +88,7 @@ export class PtyView {
     this.root.querySelector(".pty-bar").addEventListener("click", (e) => {
       const act = e.target.closest("button")?.dataset.act;
       if (act === "close") this.hide();
+      else if (act === "settings") this.onSettings?.();
       else if (act === "restart") this.connect();
       else if (act === "nvim") this.send("nvim\r");
       else if (act === "font+" || act === "font-") {
@@ -210,7 +213,8 @@ export class PtyView {
       this.exited = true;
       this.term.write("\r\n\x1b[90m[connection lost — press Enter to reconnect]\x1b[0m\r\n");
     };
-    ws.send(JSON.stringify({ type: "pty-open", cols: this.term.cols, rows: this.term.rows, workspace: vfs.ws }));
+    if (hello.lan?.length) this.onHello?.(hello);
+    ws.send(JSON.stringify({ type: "pty-open", cols: this.term.cols, rows: this.term.rows }));
     this.term.focus();
   }
 }

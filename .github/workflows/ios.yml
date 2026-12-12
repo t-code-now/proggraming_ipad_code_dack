@@ -149,3 +149,22 @@ jobs:
           fail=""
           for k in PYODIDE_OK NUMPY_OK PYODIDE_PIP_OK NATIVE_PIP_OK; do grep -q "$k" "$LOG" && echo "ok: $k" || { echo "::error::missing $k"; fail=1; }; done
           [ -z "$fail" ]
+
+      - name: Terminal app on the simulator, connected to a computer server on this Mac
+        timeout-minutes: 10
+        run: |
+          DEVICE=$(xcrun simctl list devices booted -j | python3 -c "import json,sys; print([d['udid'] for ds in json.load(sys.stdin)['devices'].values() for d in ds][0])")
+          python3 server/pycode_server.py --port 8899 --no-tunnel --lan --projects /tmp/pycode-proj > /tmp/server.log 2>&1 &
+          for i in $(seq 1 30); do grep -q "Token:" /tmp/server.log && break; sleep 1; done
+          cat /tmp/server.log
+          TOKEN=$(grep "Token:" /tmp/server.log | awk '{print $2}')
+          LINK="https://example.invalid/#remote=ws%3A%2F%2F127.0.0.1%3A8899&token=$TOKEN"
+          DATA=$(xcrun simctl get_app_container "$DEVICE" com.pycode.ipad data)
+          rm -f "$DATA/Documents/PyCode-log.txt"
+          xcrun simctl terminate "$DEVICE" com.pycode.ipad || true
+          xcrun simctl launch "$DEVICE" com.pycode.ipad -pairlink "$LINK"
+          for i in $(seq 1 120); do grep -q "terminal selftest" "$DATA/Documents/PyCode-log.txt" 2>/dev/null && break; sleep 1; done
+          echo "----- app log -----"; cat "$DATA/Documents/PyCode-log.txt" || true
+          echo "----- server log -----"; tail -20 /tmp/server.log
+          grep -q "ok=true" "$DATA/Documents/PyCode-log.txt"
+          curl -fsS http://127.0.0.1:8765/terminal.html | grep -q pairing

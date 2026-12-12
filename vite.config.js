@@ -36,7 +36,13 @@ function precacheManifest() {
 export default defineConfig({
   base,
   worker: { format: "es" },
-  build: { target: "safari16", chunkSizeWarningLimit: 6000, assetsInlineLimit: 0 },
+  build: {
+    target: "safari16",
+    chunkSizeWarningLimit: 6000,
+    assetsInlineLimit: 0,
+    // index.html: PyCode (Safari / home screen); terminal.html: the iPad app (PyCode Terminal)
+    rollupOptions: { input: { main: fileURLToPath(new URL("./index.html", import.meta.url)), terminal: fileURLToPath(new URL("./terminal.html", import.meta.url)) } },
+  },
   server: {
     headers: { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp" },
   },

@@ -197,8 +197,14 @@ static void RunPython(NSString *token) {
 }
 
 - (void)loadApp {
-    NSString *s = [NSString stringWithFormat:@"http://127.0.0.1:%d/?native=%@", kPort, self.token];
-    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"selftest"]) s = [s stringByAppendingString:@"&selftest=1"];
+    // The app is PyCode Terminal: a terminal on the paired computer (nvim / NvChad).
+    // (PyCode itself runs in Safari; /?native=<token> still opens it here, with native Python.)
+    NSString *s = [NSString stringWithFormat:@"http://127.0.0.1:%d/terminal.html", kPort];
+    NSString *pair = [[NSUserDefaults standardUserDefaults] stringForKey:@"pairlink"];  // CI: pair and self-test the terminal
+    if (pair.length)
+        s = [s stringByAppendingFormat:@"?selftest=1&pair=%@", [pair stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet alphanumericCharacterSet]]];
+    else if ([[NSUserDefaults standardUserDefaults] boolForKey:@"selftest"])
+        s = [NSString stringWithFormat:@"http://127.0.0.1:%d/?native=%@&selftest=1", kPort, self.token];
     [self.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:s]]];
 }
 
