@@ -15,6 +15,7 @@ import { installPythonLanguageFeatures, lsp, formatDocument, goToDefinition, fin
 import { SearchView, PackagesView, SettingsView, ProblemsView, PlotsView } from "./views.js";
 import { SAMPLE_PROJECT } from "./sample.js";
 import { registerServiceWorker } from "./sw-register.js";
+import { isNativeApp, NATIVE_TOKEN, NATIVE_URL } from "./native.js";
 import { shareMenu, readShareLink, clearShareHash } from "./share.js";
 import { requestPersistentStorage, backupAll, restoreBackup, installBackupReminder, showStorage } from "./backup.js";
 
@@ -23,7 +24,7 @@ const app = $("app");
 
 async function boot() {
   // Make the page cross-origin isolated (needed for input() + Stop); reloads once on first visit.
-  if (await registerServiceWorker()) return;
+  if (!isNativeApp && (await registerServiceWorker())) return;
 
   await vfs.init();
   requestPersistentStorage();
@@ -226,7 +227,7 @@ async function boot() {
   const renderPython = () => {
     const st = python.status;
     sbPython.innerHTML = "";
-    const where = python.isRemote ? python.remote.host || "computer" : "Pyodide";
+    const where = python.isRemote ? (isNativeApp ? "native" : python.remote.host || "computer") : "Pyodide";
     if (st === "loading") sbPython.append(icon("loading", "codicon-modifier-spin"), " Python loading…");
     else if (st === "connecting") sbPython.append(icon("loading", "codicon-modifier-spin"), " Connecting…");
     else if (st === "error" || st === "off") sbPython.append(icon(python.isRemote ? "debug-disconnect" : "error"), python.isRemote ? " Not connected" : " Python failed");
@@ -234,7 +235,8 @@ async function boot() {
     sbRemote.innerHTML = "";
     const connected = python.remote.status === "ready" || python.remote.status === "running";
     sbRemote.className = `sb-item${python.isRemote ? (connected ? " remote-on" : " remote-off") : ""}`;
-    sbRemote.append(icon("remote"), python.isRemote ? ` ${python.remote.host || "Computer"}` : " iPad");
+    if (isNativeApp) sbRemote.append(icon(python.isRemote ? "zap" : "browser"), python.isRemote ? " iPad · native" : " iPad · Pyodide");
+    else sbRemote.append(icon("remote"), python.isRemote ? ` ${python.remote.host || "Computer"}` : " iPad");
     terminal.refreshPrompt?.();
   };
   python.addEventListener("status", renderPython);
@@ -243,13 +245,14 @@ async function boot() {
     renderPython();
     if (terminal.mode === "shell") {
       terminal.term.write("\r\x1b[2K");
-      terminal.write(python.isRemote ? `\x1b[90mPython now runs on your computer${python.remote.host ? ` (${python.remote.host})` : ""}.\x1b[0m\n` : "\x1b[90mPython now runs on this iPad.\x1b[0m\n");
+      if (isNativeApp) terminal.write(python.isRemote ? "\x1b[90mPython now runs natively on this iPad (fast).\x1b[0m\n" : "\x1b[90mPython now runs in Pyodide (numpy, pandas, matplotlib…).\x1b[0m\n");
+      else terminal.write(python.isRemote ? `\x1b[90mPython now runs on your computer${python.remote.host ? ` (${python.remote.host})` : ""}.\x1b[0m\n` : "\x1b[90mPython now runs on this iPad.\x1b[0m\n");
       terminal.showPrompt();
     }
     packages.refreshSoon();
   });
   python.remote.addEventListener("connection", (e) => {
-    if (e.detail.connected && python.isRemote && terminal.mode === "shell") {
+    if (e.detail.connected && python.isRemote && terminal.mode === "shell" && !isNativeApp) {
       terminal.term.write("\r\x1b[2K");
       terminal.write(`\x1b[32mConnected to ${e.detail.host} — Python ${e.detail.version} (${e.detail.platform})\x1b[0m\n`);
       terminal.showPrompt();
@@ -259,6 +262,21 @@ async function boot() {
   sbRemote.addEventListener("click", () => runCommand("remote.showMenu"));
 
   registerCommand("remote.showMenu", "Remote: Choose Where Python Runs…", async () => {
+    if (isNativeApp) {
+      const r = await quickPick({
+        placeholder: "Where should Python run?",
+        items: [
+          { id: "remote", label: "Native Python", description: `${python.isRemote ? "current — " : ""}fast · standard library + pure-Python packages`, icon: "zap" },
+          { id: "local", label: "Pyodide", description: `${python.isRemote ? "" : "current — "}numpy, pandas, matplotlib, scipy, scikit-learn…`, icon: "browser" },
+        ],
+      });
+      if (r?.id === "local") python.setTarget("local");
+      else if (r?.id === "remote") {
+        python.setTarget("remote");
+        python.remote.connect().catch(() => {});
+      }
+      return;
+    }
     const cfg = python.remote.config;
     const info = python.remote.connectionInfo();
     const items = [
@@ -343,6 +361,7 @@ async function boot() {
   }
   // pairing link printed by the server: …/#remote=wss://…&token=…
   const pairFromHash = async () => {
+    if (isNativeApp) return;
     const m = location.hash.match(/[#&]remote=([^&]+)&token=([^&]+)/);
     if (!m) return;
     history.replaceState(null, "", location.pathname + location.search);

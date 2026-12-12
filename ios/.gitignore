@@ -1,0 +1,5 @@
+Python.xcframework/
+web/
+app/pycode_server.py
+PyCode.xcodeproj/
+build/

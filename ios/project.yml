@@ -1,0 +1,41 @@
+name: PyCode
+options:
+  bundleIdPrefix: com.pycode
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  PyCode:
+    type: application
+    platform: iOS
+    sources:
+      - path: PyCode
+      - path: app
+        type: folder
+        buildPhase: resources
+      - path: web
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - framework: Python.xcframework
+        embed: true
+        codeSign: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pycode.ipad
+        PRODUCT_NAME: PyCode
+        INFOPLIST_FILE: PyCode/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        CLANG_ENABLE_OBJC_ARC: YES
+        GCC_C_LANGUAGE_STANDARD: gnu11
+        SUPPORTS_MACCATALYST: NO
+    postBuildScripts:
+      - name: Install Python standard library
+        script: |
+          "$PROJECT_DIR/scripts/install_python.sh"
+        basedOnDependencyAnalysis: false

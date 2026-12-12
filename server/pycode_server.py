@@ -457,7 +457,7 @@ class Session:
 async def client(reader, writer, args, token):
     peer = writer.get_extra_info("peername")
     try:
-        ws = await handshake(reader, writer)
+        ws = await HOOKS["handshake"](reader, writer)
     except Exception:
         writer.close()
         return
@@ -474,10 +474,9 @@ async def client(reader, writer, args, token):
         await asyncio.sleep(1)
         await ws.close()
         return
-    version = subprocess.run([args.python, "-c", "import sys;print(sys.version.split()[0])"], capture_output=True, text=True).stdout.strip()
-    await ws.send({"type": "hello", "version": version, "host": socket.gethostname(), "platform": f"{platform.system()} {platform.machine()}"})
+    await ws.send({"type": "hello", **HOOKS["hello"](args)})
     log(f"iPad connected ({peer[0] if peer else '?'})")
-    session = Session(ws, args)
+    session = HOOKS["session"](ws, args)
     session.last_sync = time.time()
     tasks = set()
     try:
@@ -511,6 +510,15 @@ async def client(reader, writer, args, token):
         session.interrupt(force=True)
         await ws.close()
         log("iPad disconnected")
+
+
+def default_hello(args):
+    version = subprocess.run([args.python, "-c", "import sys;print(sys.version.split()[0])"], capture_output=True, text=True).stdout.strip()
+    return {"version": version, "host": socket.gethostname(), "platform": f"{platform.system()} {platform.machine()}"}
+
+
+# Replaceable pieces, so the same server can run embedded in the iPad app (no subprocesses there).
+HOOKS = {"hello": default_hello, "session": lambda ws, args: Session(ws, args), "handshake": handshake}
 
 
 def load_token(new=False):

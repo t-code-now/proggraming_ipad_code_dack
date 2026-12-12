@@ -1,0 +1,101 @@
+# Builds the native iPad app (PyCode.ipa) on a macOS runner and publishes it as the
+# "ios-latest" release. Install it with Sideloadly / AltStore / SideStore (they sign it
+# with your own Apple ID).
+name: Build iPad app
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - "src/**"
+      - "server/**"
+      - "public/**"
+      - "index.html"
+      - "package.json"
+      - "package-lock.json"
+      - "vite.config.js"
+      - "scripts/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-build
+  cancel-in-progress: true
+
+env:
+  PYTHON_SUPPORT: "3.14-b15"
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build the web interface
+        run: |
+          npm ci
+          npm run build
+        env:
+          BASE_PATH: /
+
+      - name: Put the interface and the server into the app
+        run: |
+          rm -rf ios/web
+          cp -R dist ios/web
+          cp server/pycode_server.py ios/app/
+
+      - name: Download Python for iOS
+        run: |
+          ver="${PYTHON_SUPPORT%%-*}"
+          curl -fsSL -o /tmp/python-ios.tar.gz \
+            "https://github.com/beeware/Python-Apple-support/releases/download/${PYTHON_SUPPORT}/Python-${ver}-iOS-support.${PYTHON_SUPPORT##*-}.tar.gz"
+          tar -xzf /tmp/python-ios.tar.gz -C ios Python.xcframework
+          ls ios/Python.xcframework
+
+      - name: Generate the Xcode project
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild -project ios/PyCode.xcodeproj -scheme PyCode -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            build | tail -n 120
+
+      - name: Package PyCode.ipa
+        run: |
+          APP=build/Build/Products/Release-iphoneos/PyCode.app
+          test -d "$APP/python/lib" || { echo "Python standard library missing from the app"; exit 1; }
+          test -f "$APP/app/pycode_ios.py" && test -f "$APP/web/index.html"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          (cd out && zip -qry ../PyCode.ipa Payload)
+          ls -lh PyCode.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PyCode-ipa
+          path: PyCode.ipa
+
+      - name: Publish release "ios-latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete ios-latest --cleanup-tag -y || true
+          gh release create ios-latest PyCode.ipa \
+            --target "${{ github.sha }}" \
+            --title "PyCode for iPad (build ${{ github.run_number }})" \
+            --notes "Native iPad app. Download PyCode.ipa and install it with Sideloadly (Windows/Mac), AltStore or SideStore. Your files stay when you update or re-sign."
