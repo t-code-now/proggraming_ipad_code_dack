@@ -108,6 +108,11 @@ export class RemoteRuntime extends EventTarget {
       this.ws?.close();
     } catch {}
     this.ws = null;
+    for (const [, p] of this.pending) p.resolve({ code: 1, disconnected: true });
+    this.pending.clear();
+    this.waitingInput = false;
+    this.lastError = null;
+    this.retries = 0;
     this.setStatus("off");
   }
 
@@ -131,8 +136,15 @@ export class RemoteRuntime extends EventTarget {
       const timer = setTimeout(() => {
         if (ws.readyState !== WebSocket.OPEN) ws.close();
       }, 12000);
-      ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token: this.config.token }));
+      // Events of a socket that was replaced (switching between native Python and a
+      // computer) arrive late and must not touch the new connection.
+      const stale = () => this.ws !== ws;
+      ws.onopen = () => {
+        if (stale()) return ws.close();
+        ws.send(JSON.stringify({ type: "auth", token: this.config.token }));
+      };
       ws.onmessage = (e) => {
+        if (stale()) return;
         const m = JSON.parse(e.data);
         if (m.type === "hello") {
           clearTimeout(timer);
@@ -153,6 +165,7 @@ export class RemoteRuntime extends EventTarget {
       };
       ws.onclose = () => {
         clearTimeout(timer);
+        if (stale()) return reject(new Error("Connection replaced"));
         const wasRunning = this.status === "running";
         if (this.ws === ws) this.ws = null;
         if (this.status !== "off") this.setStatus("error");
@@ -170,6 +183,7 @@ export class RemoteRuntime extends EventTarget {
         }
       };
       ws.onerror = () => {
+        if (stale()) return;
         this.lastError = "Could not reach the computer";
       };
     });

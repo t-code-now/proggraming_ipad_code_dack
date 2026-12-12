@@ -115,7 +115,14 @@ class Runner extends EventTarget {
   }
 
   setTarget(target) {
-    if (target === this.target) return;
+    if (target === this.target) {
+      // choosing the current place again reconnects it if the connection was lost
+      if (target !== "local" && this.remote.status !== "ready" && this.remote.status !== "running" && this.remote.config) {
+        this.remote.disconnect();
+        this.remote.connect().catch(() => {});
+      }
+      return;
+    }
     if (this.active.status === "running") this.active.restart();
     if (isNativeApp && target !== "local") {
       const cfg = target === "computer" ? this.computerConfig : this.nativeConfig;

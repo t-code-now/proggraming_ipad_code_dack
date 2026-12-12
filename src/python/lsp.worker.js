@@ -143,6 +143,13 @@ def diagnostics(code, path):
         sev = "error" if isinstance(m, _SEVERE) else ("unused" if isinstance(m, _UNUSED) else "warning")
         out.append({"line": line, "col": col, "endLine": line, "endCol": col + length,
                     "message": text, "severity": sev})
+    # a function named on its own line (main instead of main()) does nothing
+    funcs = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Expr) and isinstance(n.value, ast.Name) and n.value.id in funcs:
+            out.append({"line": n.lineno, "col": n.col_offset + 1, "endLine": n.end_lineno,
+                        "endCol": n.end_col_offset + 1, "severity": "warning",
+                        "message": f"'{n.value.id}' is not called: add parentheses, {n.value.id}()"})
     return out
 
 def format_code(code, line_length):
