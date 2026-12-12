@@ -67,9 +67,14 @@ class Runner extends EventTarget {
     this.local = new LocalRuntime();
     this.remote = new RemoteRuntime();
     if (isNativeApp) {
-      // inside the iPad app: "remote" is the app's own native Python; default to it
-      this.remote.config = { url: NATIVE_URL, token: NATIVE_TOKEN };
-      this.target = localStorage.getItem("pycode.target") === "local" ? "local" : "remote";
+      // Inside the iPad app there are three places to run: "remote" is the app's own native
+      // Python, "computer" a paired PyCode server, "local" Pyodide. Native and computer share
+      // the WebSocket runtime, which is pointed at one or the other.
+      this.nativeConfig = { url: NATIVE_URL, token: NATIVE_TOKEN };
+      this.computerConfig = this.remote.config; // saved pairing, if any
+      const saved = localStorage.getItem("pycode.target");
+      this.target = saved === "local" ? "local" : saved === "computer" && this.computerConfig ? "computer" : "remote";
+      this.remote.config = this.target === "computer" ? this.computerConfig : this.nativeConfig;
     } else this.target = localStorage.getItem("pycode.target") === "remote" && this.remote.config ? "remote" : "local";
     for (const rt of [this.local, this.remote]) {
       for (const type of EVENTS)
@@ -83,10 +88,15 @@ class Runner extends EventTarget {
     this.remote.addEventListener("connection", (e) => this.dispatchEvent(new CustomEvent("connection", { detail: e.detail })));
   }
   get active() {
-    return this.override ?? (this.target === "remote" ? this.remote : this.local);
+    return this.override ?? (this.target === "local" ? this.local : this.remote);
   }
+  /** Runs over the WebSocket protocol: on a computer, or the app's native Python. */
   get isRemote() {
-    return this.target === "remote";
+    return this.target !== "local";
+  }
+  /** The app's own native Python (not a computer, not Pyodide). */
+  get onNative() {
+    return isNativeApp && this.target === "remote";
   }
   get status() {
     return this.active.status;
@@ -107,12 +117,46 @@ class Runner extends EventTarget {
   setTarget(target) {
     if (target === this.target) return;
     if (this.active.status === "running") this.active.restart();
+    if (isNativeApp && target !== "local") {
+      const cfg = target === "computer" ? this.computerConfig : this.nativeConfig;
+      if (!cfg) return;
+      if (this.remote.config !== cfg) {
+        this.remote.disconnect();
+        this.remote.config = cfg;
+      }
+    }
     this.target = target;
     localStorage.setItem("pycode.target", target);
-    if (target === "remote") this.remote.connect();
+    if (target !== "local") this.remote.connect().catch(() => {});
     else if (this.local.status === "off") this.local.start();
     this.dispatchEvent(new CustomEvent("target", { detail: { target } }));
     this.dispatchEvent(new CustomEvent("status", { detail: { status: this.status } }));
+  }
+
+  /** In the app: pair with a computer and run there. */
+  async connectComputer(url, token) {
+    if (this.active.status === "running") this.active.restart();
+    this.target = "computer";
+    localStorage.setItem("pycode.target", "computer");
+    this.dispatchEvent(new CustomEvent("target", { detail: { target: "computer" } }));
+    try {
+      await this.remote.configure(url, token); // saves the pairing
+    } finally {
+      this.computerConfig = this.remote.config;
+    }
+    this.dispatchEvent(new CustomEvent("status", { detail: { status: this.status } }));
+  }
+  /** In the app: forget the paired computer and go back to native Python. */
+  forgetComputer() {
+    const onComputer = this.target === "computer";
+    this.computerConfig = null;
+    localStorage.removeItem("pycode.remote");
+    if (onComputer) {
+      this.remote.disconnect();
+      this.remote.config = this.nativeConfig;
+      this.target = null;
+      this.setTarget("remote");
+    }
   }
 
   start() {
@@ -120,7 +164,7 @@ class Runner extends EventTarget {
     if (this.remote.config) this.remote.connect();
   }
   async run(path, ...rest) {
-    if (isNativeApp && this.isRemote && !this.override) {
+    if (this.onNative && !this.override) {
       const need = await compiledImportsOf(path).catch(() => []);
       if (need.length) {
         this.override = this.local;

@@ -120,7 +120,7 @@ export class TerminalView {
   }
 
   shellPrompt() {
-    const where = python.isRemote && !isNativeApp ? `${C.magenta}${python.remote.host || "computer"}${C.reset}:` : "";
+    const where = python.isRemote && !python.onNative ? `${C.magenta}${python.remote.host || "computer"}${C.reset}:` : "";
     return `${where}${C.green}${vfs.ws}${C.reset} ${C.blue}~/project${C.reset} $ `;
   }
   showPrompt(p = null) {
@@ -466,7 +466,7 @@ export class TerminalView {
 
   /** Interactive Python on the computer: a real `python -i` process. */
   async startRemoteRepl() {
-    this.write(`${C.gray}Python ${python.version || ""} ${isNativeApp ? "(native)" : `on ${python.remote.host || "the computer"}`} — interactive shell. Type exit() or press Ctrl+D to leave.${C.reset}\n`);
+    this.write(`${C.gray}Python ${python.version || ""} ${python.onNative ? "(native)" : `on ${python.remote.host || "the computer"}`} — interactive shell. Type exit() or press Ctrl+D to leave.${C.reset}\n`);
     this.mode = "program";
     this.onRunState?.(true);
     try {
@@ -485,7 +485,7 @@ export class TerminalView {
     if (settings.get("python.terminal.clearBeforeRun") && !this.runningFromShell) this.term.clear();
     if (!this.runningFromShell) {
       // the user pressed Run: echo the command like VS Code does
-      this.term.write("\r\x1b[2K" + this.shellPrompt() + `${C.yellow}python${C.reset} ${path}${args.length ? " " + args.join(" ") : ""}${python.isRemote && !isNativeApp ? `  ${C.gray}[on ${python.remote.host || "computer"}]${C.reset}` : ""}\r\n`);
+      this.term.write("\r\x1b[2K" + this.shellPrompt() + `${C.yellow}python${C.reset} ${path}${args.length ? " " + args.join(" ") : ""}${python.isRemote && !python.onNative ? `  ${C.gray}[on ${python.remote.host || "computer"}]${C.reset}` : ""}\r\n`);
     }
     this.mode = "program";
     this.onRunState?.(true);

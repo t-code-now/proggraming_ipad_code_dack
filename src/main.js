@@ -227,7 +227,7 @@ async function boot() {
   const renderPython = () => {
     const st = python.status;
     sbPython.innerHTML = "";
-    const where = python.isRemote ? (isNativeApp ? "native" : python.remote.host || "computer") : "Pyodide";
+    const where = python.isRemote ? (python.onNative ? "native" : python.remote.host || "computer") : "Pyodide";
     if (st === "loading") sbPython.append(icon("loading", "codicon-modifier-spin"), " Python loading…");
     else if (st === "connecting") sbPython.append(icon("loading", "codicon-modifier-spin"), " Connecting…");
     else if (st === "error" || st === "off") sbPython.append(icon(python.isRemote ? "debug-disconnect" : "error"), python.isRemote ? " Not connected" : " Python failed");
@@ -235,7 +235,8 @@ async function boot() {
     sbRemote.innerHTML = "";
     const connected = python.remote.status === "ready" || python.remote.status === "running";
     sbRemote.className = `sb-item${python.isRemote ? (connected ? " remote-on" : " remote-off") : ""}`;
-    if (isNativeApp) sbRemote.append(icon(python.isRemote ? "zap" : "browser"), python.isRemote ? " iPad · native" : " iPad · Pyodide");
+    if (python.onNative) sbRemote.append(icon("zap"), " iPad · native");
+    else if (isNativeApp && !python.isRemote) sbRemote.append(icon("browser"), " iPad · Pyodide");
     else sbRemote.append(icon("remote"), python.isRemote ? ` ${python.remote.host || "Computer"}` : " iPad");
     terminal.refreshPrompt?.();
   };
@@ -245,14 +246,15 @@ async function boot() {
     renderPython();
     if (terminal.mode === "shell") {
       terminal.term.write("\r\x1b[2K");
-      if (isNativeApp) terminal.write(python.isRemote ? "\x1b[90mPython now runs natively on this iPad (fast).\x1b[0m\n" : "\x1b[90mPython now runs in Pyodide (numpy, pandas, matplotlib…).\x1b[0m\n");
+      if (python.onNative) terminal.write("\x1b[90mPython now runs natively on this iPad (fast).\x1b[0m\n");
+      else if (isNativeApp && !python.isRemote) terminal.write("\x1b[90mPython now runs in Pyodide (numpy, pandas, matplotlib…).\x1b[0m\n");
       else terminal.write(python.isRemote ? `\x1b[90mPython now runs on your computer${python.remote.host ? ` (${python.remote.host})` : ""}.\x1b[0m\n` : "\x1b[90mPython now runs on this iPad.\x1b[0m\n");
       terminal.showPrompt();
     }
     packages.refreshSoon();
   });
   python.remote.addEventListener("connection", (e) => {
-    if (e.detail.connected && python.isRemote && terminal.mode === "shell" && !isNativeApp) {
+    if (e.detail.connected && python.isRemote && terminal.mode === "shell" && !python.onNative) {
       terminal.term.write("\r\x1b[2K");
       terminal.write(`\x1b[32mConnected to ${e.detail.host} — Python ${e.detail.version} (${e.detail.platform})\x1b[0m\n`);
       terminal.showPrompt();
@@ -263,18 +265,34 @@ async function boot() {
 
   registerCommand("remote.showMenu", "Remote: Choose Where Python Runs…", async () => {
     if (isNativeApp) {
-      const r = await quickPick({
-        placeholder: "Where should Python run?",
-        items: [
-          { id: "remote", label: "Native Python", description: `${python.isRemote ? "current — " : ""}fast · standard library + pure-Python packages`, icon: "zap" },
-          { id: "local", label: "Pyodide", description: `${python.isRemote ? "" : "current — "}numpy, pandas, matplotlib, scipy, scikit-learn…`, icon: "browser" },
-        ],
-      });
-      if (r?.id === "local") python.setTarget("local");
-      else if (r?.id === "remote") {
-        python.setTarget("remote");
-        python.remote.connect().catch(() => {});
-      }
+      const cfg = python.computerConfig;
+      const onComputer = python.target === "computer";
+      const info = python.remote.connectionInfo();
+      const host = (onComputer && info.host) || cfg?.url?.replace(/^wss?:\/\//, "").replace(/\/.*$/, "");
+      const items = [
+        { id: "remote", label: "Native Python", description: `${python.onNative ? "current — " : ""}fast · standard library + pure-Python packages`, icon: "zap" },
+        { id: "local", label: "Pyodide", description: `${python.isRemote ? "" : "current — "}numpy, pandas, matplotlib, scipy, scikit-learn…`, icon: "browser" },
+      ];
+      if (cfg)
+        items.push({
+          id: "computer",
+          label: `Computer${host ? `: ${host}` : ""}`,
+          description: `${onComputer ? `current — ${info.connected ? `connected, Python ${info.version}` : info.status === "connecting" ? "connecting…" : "not connected"}` : "any library: PyTorch, TensorFlow, GPU…"}`,
+          icon: "vm",
+        });
+      items.push({ separator: true }, { id: "connect", label: cfg ? "Connect to a Different Computer…" : "Connect to a Computer…", icon: "plug" });
+      if (cfg) items.push({ id: "reconnect", label: "Reconnect to the Computer", icon: "refresh" }, { id: "forget", label: "Forget This Computer", icon: "trash" });
+      items.push({ id: "help", label: "How to Set Up Your Computer…", icon: "question" });
+      const r = await quickPick({ placeholder: "Where should Python run?", items });
+      if (!r) return;
+      if (r.id === "local" || r.id === "remote" || r.id === "computer") python.setTarget(r.id);
+      else if (r.id === "connect") runCommand("remote.connect");
+      else if (r.id === "reconnect") {
+        if (!onComputer) python.setTarget("computer");
+        python.remote.disconnect();
+        python.remote.connect().catch((e) => notify(e.message, { type: "error" }));
+      } else if (r.id === "forget") python.forgetComputer();
+      else if (r.id === "help") runCommand("remote.help");
       return;
     }
     const cfg = python.remote.config;
@@ -310,7 +328,7 @@ async function boot() {
   registerCommand("remote.connect", "Remote: Connect to a Computer…", async () => {
     const url = await prompt({
       placeholder: "Pairing link or server address (wss://xxxx.trycloudflare.com)",
-      value: python.remote.config?.url ?? "",
+      value: (isNativeApp ? python.computerConfig?.url : python.remote.config?.url) ?? "",
       prompt: "Paste the pairing link (or just the address) the PyCode server printed on your computer",
       validate: (v) => (!v.trim() ? "Enter the pairing link or server address" : null),
     });
@@ -323,6 +341,7 @@ async function boot() {
   });
   registerCommand("remote.useLocal", "Remote: Run Python on This iPad", () => python.setTarget("local"));
   registerCommand("remote.useRemote", "Remote: Run Python on the Computer", () => {
+    if (isNativeApp) return python.computerConfig ? python.setTarget("computer") : runCommand("remote.connect");
     if (!python.remote.config) return runCommand("remote.connect");
     python.setTarget("remote");
   });
@@ -337,8 +356,9 @@ async function boot() {
         "     Windows: winget install --id Cloudflare.cloudflared",
         "2. Download server/pycode_server.py from the PyCode GitHub repository and run:",
         "     python pycode_server.py",
-        "3. It prints a link — open it on this iPad (AirDrop/Messages/Mail it to yourself).",
-        "   Or use the address + token with 'Connect to a Computer…'.",
+        ...(isNativeApp
+          ? ["3. It prints a link — copy it to this iPad (AirDrop/Messages/Mail), then tap the status bar", "   ▸ 'Connect to a Computer…' and paste the whole link."]
+          : ["3. It prints a link — open it on this iPad (AirDrop/Messages/Mail it to yourself).", "   Or use the address + token with 'Connect to a Computer…'."]),
         "Editing stays on the iPad (no lag); only program output travels over the connection.",
         "",
       ].join("\n"),
@@ -349,10 +369,13 @@ async function boot() {
   async function connectRemote(url, token) {
     notify("Connecting to your computer…", { timeout: 2500 });
     try {
-      await python.remote.configure(url, token);
-      python.setTarget("remote");
+      if (isNativeApp) await python.connectComputer(url, token);
+      else {
+        await python.remote.configure(url, token);
+        python.setTarget("remote");
+      }
       notify(`Connected to ${python.remote.host}. Python ${python.remote.version} will run your code.`, {
-        actions: [{ label: "Switch back to iPad", run: () => python.setTarget("local") }],
+        actions: [{ label: "Switch back to iPad", run: () => python.setTarget(isNativeApp ? "remote" : "local") }],
         timeout: 7000,
       });
     } catch (e) {

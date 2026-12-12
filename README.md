@@ -24,10 +24,10 @@
 - חשבון מפתח בתשלום (99$ לשנה) מבטל את מגבלת ה-7 ימים.
 
 **מה שונה באפליקציה:**
-- הכפתור השמאלי בשורת המצב מחליף בין **iPad · native** (מהיר, ספרייה סטנדרטית וספריות Python טהורות מ-pip) לבין **iPad · Pyodide** (numpy, pandas, matplotlib, scipy, scikit-learn).
+- הכפתור השמאלי בשורת המצב בוחר איפה Python רץ: **iPad · native** (מהיר, ספרייה סטנדרטית וספריות Python טהורות מ-pip), **iPad · Pyodide** (numpy, pandas, matplotlib, scipy, scikit-learn) או **מחשב** (כל ספרייה). קובץ שמייבא numpy/pandas/matplotlib רץ אוטומטית ב-Pyodide.
 - הפרויקטים מופיעים גם באפליקציית **קבצים** ← באייפד שלי ← PyCode ← PyCodeProjects (מתעדכן בכל הרצה).
 - האחסון של האפליקציה נפרד מגרסת ה-Safari. להעברת הקבצים: בגרסת ה-Safari ☰ ← **Back Up All**, ובאפליקציה ☰ ← **Restore from Backup**.
-- מצב "הרצה על המחשב" זמין בגרסת ה-Safari.
+- חיבור למחשב: מריצים `pycode_server.py` במחשב, מעתיקים את הקישור שהוא מדפיס לאייפד, ובאפליקציה: שורת המצב ▸ **Connect to a Computer…** ומדביקים את הקישור כולו.
 
 ## מה יש בפנים
 | | |
