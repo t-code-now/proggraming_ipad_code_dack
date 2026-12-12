@@ -651,7 +651,15 @@ async def client(reader, writer, args, token):
                     pty_term.close()
                 cwd = session.project_dir(msg.get("workspace")) if msg.get("workspace") and msg.get("inProject") else Path.home()
                 pty_term = HOOKS["pty"](ws, cwd, int(msg.get("cols", 80)), int(msg.get("rows", 24)), msg.get("command"))
-                if not await pty_term.start():
+                try:
+                    ok = await pty_term.start()
+                except Exception as e:
+                    import traceback
+                    log("terminal failed:\n" + traceback.format_exc())
+                    await ws.send({"type": "pty-out", "data": f"Could not start the terminal: {type(e).__name__}: {e}\r\n"})
+                    ok = False
+                if not ok:
+                    pty_term = None
                     await ws.send({"type": "pty-exit", "code": 1})
             elif t == "pty-in":
                 if pty_term:
@@ -692,11 +700,6 @@ def lan_addresses():
             ips.add(sock.getsockname()[0])
     except OSError:
         pass
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ips.add(info[4][0])
-    except OSError:
-        pass
     private = re.compile(r"^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)")
     return sorted(ip for ip in ips if private.match(ip))
 
@@ -705,7 +708,7 @@ def default_hello(args):
     version = subprocess.run([args.python, "-c", "import sys;print(sys.version.split()[0])"], capture_output=True, text=True).stdout.strip()
     hello = {"version": version, "host": socket.gethostname(), "platform": f"{platform.system()} {platform.machine()}"}
     if getattr(args, "lan", False):
-        hello["lan"] = [f"ws://{ip}:{args.port}" for ip in lan_addresses()]
+        hello["lan"] = [f"ws://{ip}:{args.port}" for ip in getattr(args, "lan_ips", [])]
     return hello
 
 
@@ -851,6 +854,7 @@ async def main():
         return
     if args.lan and args.host == "127.0.0.1":
         args.host = "0.0.0.0"
+    args.lan_ips = lan_addresses() if args.lan else []
     token = load_token(args.new_token)
     Path(args.projects).expanduser().mkdir(parents=True, exist_ok=True)
 
@@ -874,7 +878,7 @@ async def main():
             print("! cloudflared started but did not report an address; check your internet connection.")
     print_pairing(url, token, args.app_url)
     if args.lan:
-        addrs = lan_addresses()
+        addrs = args.lan_ips
         print(" Home network (direct, used automatically by the iPad app's terminal):", ", ".join(f"ws://{a}:{args.port}" for a in addrs) or "none found")
         if IS_WINDOWS:
             print(" If Windows asks whether to allow Python on private networks, choose Allow.")

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -22,12 +23,18 @@ async def main():
                                "--projects", str(home / "proj")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         token = None
-        deadline = time.time() + 60
-        while time.time() < deadline and token is None:
-            line = server.stdout.readline()
-            print("server:", line.rstrip())
-            if "Token:" in line:
-                token = line.split("Token:")[1].strip()
+        got_token = threading.Event()
+
+        def read_output():  # keep printing the server's output (and never let its pipe fill up)
+            nonlocal token
+            for line in server.stdout:
+                print("server:", line.rstrip(), flush=True)
+                if "Token:" in line and token is None:
+                    token = line.split("Token:")[1].strip()
+                    got_token.set()
+
+        threading.Thread(target=read_output, daemon=True).start()
+        got_token.wait(60)
         assert token, "server did not print a token"
 
         async with websockets.connect(f"ws://127.0.0.1:{PORT}") as ws:
@@ -77,6 +84,7 @@ async def main():
             print("terminal OK")
     finally:
         server.terminate()
+        time.sleep(1)
 
 
 asyncio.run(main())
