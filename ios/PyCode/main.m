@@ -45,6 +45,7 @@ static void RunPython(NSString *token) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     setenv("PYCODE_WEBROOT", [[res stringByAppendingPathComponent:@"web"] UTF8String], 1);
     setenv("PYCODE_DATA", [docs UTF8String], 1);
+    setenv("PYCODE_APPDIR", [[res stringByAppendingPathComponent:@"app"] UTF8String], 1);
     setenv("PYCODE_TOKEN", [token UTF8String], 1);
     setenv("PYCODE_PORT", [[NSString stringWithFormat:@"%d", kPort] UTF8String], 1);
     setenv("NO_COLOR", "1", 1);
@@ -72,10 +73,9 @@ static void RunPython(NSString *token) {
     status = PyConfig_Read(&config);
     if (PyStatus_Exception(status)) { PythonFailed([NSString stringWithFormat:@"Python read failed: %s", status.err_msg ?: "?"]); PyConfig_Clear(&config); return; }
 
-    wchar_t *app = Py_DecodeLocale([[res stringByAppendingPathComponent:@"app"] UTF8String], NULL);
-    status = PyWideStringList_Insert(&config.module_search_paths, 0, app);
-    PyMem_RawFree(app);
-    if (PyStatus_Exception(status)) { PythonFailed([NSString stringWithFormat:@"Python path failed: %s", status.err_msg ?: "?"]); PyConfig_Clear(&config); return; }
+    // The app's own code (Resources/app) is put on sys.path by the start-up script below:
+    // since Python 3.11, PyConfig_Read no longer fills module_search_paths, so a path
+    // inserted into that list here would replace the standard library's.
 
     status = Py_InitializeFromConfig(&config);
     PyConfig_Clear(&config);
@@ -85,6 +85,9 @@ static void RunPython(NSString *token) {
     int rc = PyRun_SimpleString(
         "import os, sys, traceback\n"
         "try:\n"
+        "    _d = os.environ['PYCODE_APPDIR']\n"
+        "    if _d not in sys.path:\n"
+        "        sys.path.insert(0, _d)\n"
         "    import pycode_ios\n"
         "    pycode_ios.main_from_env()\n"
         "except BaseException:\n"
