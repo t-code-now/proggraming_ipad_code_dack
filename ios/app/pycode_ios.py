@@ -559,5 +559,5 @@ def main(webroot, data_dir, token, port=PORT):
         log(f"pip unavailable: {e}")
     os.environ.setdefault("HOME", str(data))
     args = SimpleNamespace(projects=str(projects), python=sys.executable or "python3")
-    srv.HOOKS.update(hello=hello, session=lambda ws, a: InProcessSession(ws, a), handshake=app_handshake)
+    srv.HOOKS.update(hello=hello, session=lambda ws, a: InProcessSession(ws, a), handshake=app_handshake, pty=None)  # iOS: no processes
     asyncio.run(serve(port, token, args))
