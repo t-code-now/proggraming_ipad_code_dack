@@ -35,13 +35,13 @@ async function openSocket(cfg, lan) {
       };
       ws.onerror = ws.onclose = () => (clearTimeout(timer), reject(new Error("unreachable")));
     });
-  // https pages (Safari version) may not open ws:// connections; the app (http://127.0.0.1) can
-  if (location.protocol === "http:")
-    for (const url of lan ?? []) {
-      try {
-        return await tryUrl(url, 1500);
-      } catch {}
-    }
+  // https pages (Safari version) may not open ws:// connections; the app (http://127.0.0.1) can.
+  // Direct addresses (home network, Tailscale) are tried together; the first that answers wins.
+  if (location.protocol === "http:" && lan?.length) {
+    try {
+      return await Promise.any(lan.map((url) => tryUrl(url, 2000)));
+    } catch {}
+  }
   return tryUrl(cfg.url, 15000);
 }
 
@@ -191,8 +191,9 @@ export class PtyView {
     const { ws, hello, url } = conn;
     this.ws = ws;
     const direct = url.startsWith("ws://");
+    const tailscale = /^ws:\/\/100\./.test(url);
     this.root.querySelector(".pty-host").textContent = hello.host || "Computer";
-    this.root.querySelector(".pty-via").textContent = direct ? "home network · direct" : "via internet";
+    this.root.querySelector(".pty-via").textContent = tailscale ? "Tailscale · direct" : direct ? "home network · direct" : "via internet";
     this.root.querySelector(".pty-via").className = `pty-via ${direct ? "fast" : ""}`;
     this.term.reset();
     try {

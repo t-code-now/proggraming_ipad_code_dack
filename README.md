@@ -15,6 +15,8 @@ PyCode עצמו רץ ב-Safari (או כקיצור במסך הבית). האפלי
 2. בכל פעם: `python pycode_server.py --lan`. ‏`--lan` מאפשר חיבור ישיר באותה רשת. ב-Windows, אם נשאלים, מאשרים ל-Python גישה לרשתות פרטיות.
 3. מעבירים לאייפד את הקישור שהשרת מדפיס, ובאפליקציה מדביקים אותו פעם אחת.
 
+**מרחוק (רשת אחרת, סלולר, עבודה): Tailscale.** מתקינים [Tailscale](https://tailscale.com) (חינמי) במחשב ובאייפד ומתחברים עם אותו חשבון. מאותו רגע האייפד מתחבר למחשב ישירות ומוצפן מכל מקום, בלי לעבור דרך Cloudflare: הדיליי הוא רק המרחק האמיתי, והכתובת קבועה. אפשר אפילו להריץ `python pycode_server.py --lan --no-tunnel`, והקישור שיודפס ישתמש בכתובת ה-Tailscale. בשורה העליונה יופיע "Tailscale · direct".
+
 באפליקציה: הכפתור **nvim** פותח את Neovim. בשורה התחתונה יש Esc, Ctrl, Tab וחצים, ו-A-/A+ משנים את גודל הטקסט. בשורה העליונה כתוב "home network · direct" כשהחיבור ישיר, ו-"via internet" כשהוא עובר דרך האינטרנט. אותו טרמינל זמין גם ב-PyCode ב-Safari (כפתור ⌨ בסרגל הצד), אבל שם החיבור תמיד עובר דרך האינטרנט.
 
 **הורדה:** [PyCode.ipa](https://github.com/t-code-now/proggraming_ipad_code_dack/releases/download/ios-latest/PyCode.ipa) — GitHub בונה אותה מחדש אוטומטית בכל עדכון ([דף הגרסה](https://github.com/t-code-now/proggraming_ipad_code_dack/releases/tag/ios-latest)).

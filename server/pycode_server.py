@@ -691,16 +691,33 @@ async def client(reader, writer, args, token):
         log("iPad disconnected")
 
 
+def tailscale_addresses():
+    """Tailscale (100.64.0.0/10) addresses: direct, encrypted connections from any network."""
+    exe = shutil.which("tailscale")
+    if not exe and IS_WINDOWS:
+        c = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale" / "tailscale.exe"
+        exe = str(c) if c.is_file() else None
+    if not exe and Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale").exists():
+        exe = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return []
+    return [ip for ip in out.split() if re.match(r"^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.", ip)]
+
+
 def lan_addresses():
-    """This computer's addresses on the home network (for direct, low-latency connections)."""
-    ips = set()
+    """This computer's addresses on the home network and on Tailscale (direct, low-latency connections)."""
+    ips = set(tailscale_addresses())
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.connect(("192.0.2.1", 9))  # no packet is sent; picks the outgoing interface
             ips.add(sock.getsockname()[0])
     except OSError:
         pass
-    private = re.compile(r"^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)")
+    private = re.compile(r"^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)")
     return sorted(ip for ip in ips if private.match(ip))
 
 
@@ -876,10 +893,16 @@ async def main():
             print("  (Or put this server behind any HTTPS tunnel/proxy, e.g. Tailscale serve, and use --no-tunnel.)\n")
         else:
             print("! cloudflared started but did not report an address; check your internet connection.")
+    if url.startswith("ws://127.0.0.1") and args.lan_ips:
+        # no tunnel: pair with the Tailscale / home-network address (fixed, so pairing once is enough)
+        best = sorted(args.lan_ips, key=lambda ip: not ip.startswith("100."))[0]
+        url = f"ws://{best}:{args.port}"
     print_pairing(url, token, args.app_url)
     if args.lan:
         addrs = args.lan_ips
-        print(" Home network (direct, used automatically by the iPad app's terminal):", ", ".join(f"ws://{a}:{args.port}" for a in addrs) or "none found")
+        print(" Direct addresses (used automatically by the iPad app's terminal):", ", ".join(f"ws://{a}:{args.port}" for a in addrs) or "none found")
+        if not any(a.startswith("100.") for a in addrs):
+            print(" Tip: install Tailscale on this computer and the iPad for a direct connection from any network.")
         if IS_WINDOWS:
             print(" If Windows asks whether to allow Python on private networks, choose Allow.")
         print()
