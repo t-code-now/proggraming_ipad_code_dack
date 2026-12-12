@@ -107,7 +107,7 @@ jobs:
           set -o pipefail
           xcodebuild -project ios/PyCode.xcodeproj -scheme PyCode -configuration Debug \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build-sim \
-            CODE_SIGNING_ALLOWED=NO build | tail -n 60
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO build | tail -n 60
 
       - name: Start the app in the simulator and check Python
         timeout-minutes: 15
