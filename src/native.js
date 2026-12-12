@@ -8,7 +8,7 @@ export const isNativeApp = !!NATIVE_TOKEN;
 export const NATIVE_URL = `ws://${location.host}`;
 export const isSelfTest = isNativeApp && params.get("selftest") === "1";
 
-/** Diagnostics: in the app, errors are written to Documents/.pycode-web.log by the embedded server. */
+/** Diagnostics: in the app, errors are written to Documents/PyCode-log.txt by the embedded server. */
 export function nativeLog(...parts) {
   if (!isNativeApp) return;
   const text = parts.map((p) => (p instanceof Error ? `${p.name}: ${p.message}\n${p.stack ?? ""}` : typeof p === "string" ? p : JSON.stringify(p))).join(" ");

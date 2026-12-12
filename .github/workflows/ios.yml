@@ -140,7 +140,7 @@ jobs:
           echo "Python started and is serving the interface."
           ls "$DATA/Documents"
           # the app's web interface runs a self-test of Pyodide (see selfTest in src/main.js)
-          LOG="$DATA/Documents/.pycode-web.log"
+          LOG="$DATA/Documents/PyCode-log.txt"
           for i in $(seq 1 600); do
             grep -q "selftest: done" "$LOG" 2>/dev/null && break
             sleep 1

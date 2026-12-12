@@ -88,7 +88,7 @@ async def app_handshake(reader, writer):
         log("web: " + text)
         if DATA_DIR is not None:
             try:
-                with open(DATA_DIR / ".pycode-web.log", "a", encoding="utf-8") as f:
+                with open(DATA_DIR / "PyCode-log.txt", "a", encoding="utf-8") as f:
                     f.write(time.strftime("%H:%M:%S ") + text + "\n")
             except OSError:
                 pass
@@ -382,21 +382,20 @@ class InProcessSession(srv.Session):
                 "(numpy, pandas, …) cannot be loaded by iOS — switch to Pyodide (status bar ▸ iPad) for those.\n"})
         return code
 
-    def missing(self):
-        names = set()
-        local = set()
-        files = {}
-        for f in self.walk():
-            if f.suffix == ".py":
-                rel = f.relative_to(self.project)
-                local.add(rel.stem)
-                if len(rel.parts) > 1:
-                    local.add(rel.parts[0])
-                files[rel.as_posix()] = f.read_text("utf-8", "replace")
+    def missing(self, entry):
+        """Third-party modules imported by the entry file or the project modules it imports
+        (not by every file in the project), which aren't installed."""
         import ast
-        for code in files.values():
+        names = set()
+        seen = set()
+        todo = [Path(entry)]
+        while todo:
+            f = todo.pop()
+            if f in seen or not f.is_file():
+                continue
+            seen.add(f)
             try:
-                tree = ast.parse(code)
+                tree = ast.parse(f.read_text("utf-8", "replace"))
             except SyntaxError:
                 continue
             optional = set()
@@ -404,14 +403,25 @@ class InProcessSession(srv.Session):
                 if isinstance(node, ast.Try):
                     for sub in node.body:
                         optional.update(id(n) for n in ast.walk(sub))
+            found = []
             for n in ast.walk(tree):
                 if id(n) in optional:
                     continue
                 if isinstance(n, ast.Import):
-                    names.update(a.name.split(".")[0] for a in n.names)
+                    found += [a.name for a in n.names]
                 elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
-                    names.add(n.module.split(".")[0])
-        names -= local
+                    found.append(n.module)
+            for name in found:
+                parts = name.split(".")
+                local = [base / Path(*parts).with_suffix(".py") for base in (f.parent, self.project)]
+                local += [base / Path(*parts) / "__init__.py" for base in (f.parent, self.project)]
+                local += [base / (parts[0] + ".py") for base in (f.parent, self.project)]
+                local += [base / parts[0] / "__init__.py" for base in (f.parent, self.project)]
+                hit = next((p for p in local if p.is_file()), None)
+                if hit:
+                    todo.append(hit)
+                elif not (f.parent / parts[0]).is_dir() and not (self.project / parts[0]).is_dir():
+                    names.add(parts[0])
         std = set(getattr(sys, "stdlib_module_names", ())) | set(sys.builtin_module_names)
         out = []
         for n in sorted(names - std):
@@ -432,7 +442,7 @@ class InProcessSession(srv.Session):
             self.write_files(msg)
             path = srv.safe_join(self.project, msg["path"])
             if msg.get("autoInstall", True):
-                missing = self.missing()
+                missing = self.missing(path)
                 if missing:
                     await self.ws.send({"type": "info", "text": "Auto-installing missing packages: " + ", ".join(missing)})
                     await self.pip(["install", *missing])
