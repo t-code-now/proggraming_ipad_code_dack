@@ -1370,3 +1370,61 @@ textarea:focus {
     display: none;
   }
 }
+
+/* ---------------- computer terminal (nvim) ---------------- */
+@font-face {
+  font-family: "Symbols Nerd Font Mono";
+  src: url("/fonts/SymbolsNerdFontMono.woff2") format("woff2");
+  font-display: block;
+}
+#ptyview {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  background: #181818;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+}
+#ptyview[hidden] { display: none; }
+.pty-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 8px;
+  background: #1f1f1f;
+  border-bottom: 1px solid #2b2b2b;
+  color: #cccccc;
+  font-size: 13px;
+  flex: none;
+}
+.pty-title { display: inline-flex; align-items: center; gap: 6px; }
+.pty-via { color: #8b8b8b; font-size: 12px; }
+.pty-via.fast { color: #3fb950; }
+.pty-spacer { flex: 1; }
+.pty-bar button, .pty-keys button {
+  background: #2b2b2b;
+  color: #cccccc;
+  border: 1px solid #3c3c3c;
+  border-radius: 5px;
+  font: 13px -apple-system, system-ui, sans-serif;
+  min-width: 34px;
+  height: 26px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.pty-bar button:active, .pty-keys button:active, .pty-keys button.on { background: #0078d4; border-color: #0078d4; color: #fff; }
+.pty-term { flex: 1; min-height: 0; padding: 4px 0 0 6px; }
+.pty-term .xterm { height: 100%; }
+.pty-keys {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  background: #1f1f1f;
+  border-top: 1px solid #2b2b2b;
+  overflow-x: auto;
+  flex: none;
+}

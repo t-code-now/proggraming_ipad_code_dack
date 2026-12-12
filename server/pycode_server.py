@@ -454,6 +454,153 @@ class Session:
             asyncio.get_running_loop().call_later(2.5, lambda: self.proc is proc and self.interrupt(force=True))
 
 
+# ---------------------------------------------------------------- real terminal (for nvim etc.)
+def shell_argv(command=None):
+    """The user's shell; with command, run it first and stay in the shell afterwards."""
+    if IS_WINDOWS:
+        ps = shutil.which("pwsh") or shutil.which("powershell")
+        if ps:
+            return [ps, "-NoLogo"] + (["-NoExit", "-Command", command] if command else [])
+        return ["cmd.exe"] + (["/k", command] if command else [])
+    sh = os.environ.get("SHELL") or shutil.which("bash") or "/bin/sh"
+    return [sh, "-lc", f"{command}; exec {sh} -l"] if command else [sh, "-l"]
+
+
+class PtyTerminal:
+    """A pseudo-terminal on this computer, shown full-screen on the iPad (xterm.js)."""
+
+    def __init__(self, ws, cwd, cols, rows, command=None):
+        self.ws, self.cwd, self.cols, self.rows = ws, cwd, max(cols, 10), max(rows, 4)
+        self.command = command
+        self.proc = None  # Windows (pywinpty)
+        self.pid = self.fd = None  # POSIX
+        self.closed = False
+
+    def env(self):
+        env = dict(os.environ)
+        env.update(TERM="xterm-256color", COLORTERM="truecolor", PYCODE_TERMINAL="1")
+        return env
+
+    async def start(self):
+        argv = shell_argv(self.command)
+        if IS_WINDOWS:
+            try:
+                from winpty import PtyProcess
+            except ImportError:
+                await self.out("\x1b[90mInstalling pywinpty (needed for the terminal on Windows)…\x1b[0m\r\n")
+                r = await asyncio.to_thread(subprocess.run, [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "pywinpty"], capture_output=True, text=True)
+                if r.returncode != 0:
+                    await self.out(f"Could not install pywinpty:\r\n{r.stderr}\r\nRun: {sys.executable} -m pip install pywinpty\r\n")
+                    return False
+                from winpty import PtyProcess
+            self.proc = PtyProcess.spawn(subprocess.list2cmdline(argv), cwd=str(self.cwd), env=self.env(), dimensions=(self.rows, self.cols))
+            asyncio.ensure_future(self.pump_windows())
+        else:
+            import pty
+            self.pid, self.fd = pty.fork()
+            if self.pid == 0:  # child
+                try:
+                    os.chdir(self.cwd)
+                    os.execvpe(argv[0], argv, self.env())
+                finally:
+                    os._exit(127)
+            self.resize(self.cols, self.rows)
+            asyncio.ensure_future(self.pump_posix())
+        log(f"terminal started: {' '.join(argv)}")
+        return True
+
+    async def out(self, text):
+        if text:
+            await self.ws.send({"type": "pty-out", "data": text})
+
+    async def pump_posix(self):
+        import codecs
+        loop = asyncio.get_running_loop()
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        q = asyncio.Queue()
+
+        def readable():
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError:
+                data = b""
+            q.put_nowait(data)
+            if not data:
+                loop.remove_reader(self.fd)
+
+        loop.add_reader(self.fd, readable)
+        while True:
+            data = await q.get()
+            if not data:
+                break
+            # merge what is already queued into one message (fast output, e.g. nvim redraws)
+            while not q.empty() and data:
+                more = q.get_nowait()
+                if not more:
+                    q.put_nowait(b"")
+                    break
+                data += more
+            await self.out(dec.decode(data))
+        code = 0
+        try:
+            _, status = os.waitpid(self.pid, 0)
+            code = os.waitstatus_to_exitcode(status)
+        except ChildProcessError:
+            pass
+        await self.exited(code)
+
+    async def pump_windows(self):
+        while True:
+            try:
+                data = await asyncio.to_thread(self.proc.read, 65536)
+            except EOFError:
+                break
+            except Exception:
+                if not self.proc.isalive():
+                    break
+                await asyncio.sleep(0.01)
+                continue
+            await self.out(data)
+        await self.exited(self.proc.exitstatus or 0)
+
+    async def exited(self, code):
+        if not self.closed:
+            self.closed = True
+            await self.ws.send({"type": "pty-exit", "code": code})
+
+    def write(self, data):
+        if self.closed:
+            return
+        try:
+            if self.proc is not None:
+                self.proc.write(data)
+            elif self.fd is not None:
+                os.write(self.fd, data.encode())
+        except OSError:
+            pass
+
+    def resize(self, cols, rows):
+        self.cols, self.rows = max(int(cols), 10), max(int(rows), 4)
+        try:
+            if self.proc is not None:
+                self.proc.setwinsize(self.rows, self.cols)
+            elif self.fd is not None:
+                import fcntl, termios
+                fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
+        except Exception:
+            pass
+
+    def close(self):
+        try:
+            if self.proc is not None:
+                self.proc.terminate(force=True)
+            elif self.pid:
+                os.kill(self.pid, signal.SIGHUP)
+                os.close(self.fd)
+        except Exception:
+            pass
+
+
 async def client(reader, writer, args, token):
     peer = writer.get_extra_info("peername")
     try:
@@ -479,6 +626,7 @@ async def client(reader, writer, args, token):
     session = HOOKS["session"](ws, args)
     session.last_sync = time.time()
     tasks = set()
+    pty_term = None
     try:
         while True:
             raw = await ws.recv()
@@ -494,6 +642,27 @@ async def client(reader, writer, args, token):
                 session.interrupt()
             elif t == "kill":
                 session.interrupt(force=True)
+            elif t == "pty-open":
+                if HOOKS.get("pty") is None:
+                    await ws.send({"type": "pty-out", "data": "The terminal is available when connected to a computer.\r\n"})
+                    await ws.send({"type": "pty-exit", "code": 1})
+                    continue
+                if pty_term:
+                    pty_term.close()
+                cwd = session.project_dir(msg.get("workspace")) if msg.get("workspace") and msg.get("inProject") else Path.home()
+                pty_term = HOOKS["pty"](ws, cwd, int(msg.get("cols", 80)), int(msg.get("rows", 24)), msg.get("command"))
+                if not await pty_term.start():
+                    await ws.send({"type": "pty-exit", "code": 1})
+            elif t == "pty-in":
+                if pty_term:
+                    pty_term.write(msg.get("data", ""))
+            elif t == "pty-resize":
+                if pty_term:
+                    pty_term.resize(msg.get("cols", 80), msg.get("rows", 24))
+            elif t == "pty-close":
+                if pty_term:
+                    pty_term.close()
+                    pty_term = None
             else:
                 async def run(m=msg):
                     try:
@@ -508,17 +677,40 @@ async def client(reader, writer, args, token):
         pass
     finally:
         session.interrupt(force=True)
+        if pty_term:
+            pty_term.close()
         await ws.close()
         log("iPad disconnected")
 
 
+def lan_addresses():
+    """This computer's addresses on the home network (for direct, low-latency connections)."""
+    ips = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 9))  # no packet is sent; picks the outgoing interface
+            ips.add(sock.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+    private = re.compile(r"^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)")
+    return sorted(ip for ip in ips if private.match(ip))
+
+
 def default_hello(args):
     version = subprocess.run([args.python, "-c", "import sys;print(sys.version.split()[0])"], capture_output=True, text=True).stdout.strip()
-    return {"version": version, "host": socket.gethostname(), "platform": f"{platform.system()} {platform.machine()}"}
+    hello = {"version": version, "host": socket.gethostname(), "platform": f"{platform.system()} {platform.machine()}"}
+    if getattr(args, "lan", False):
+        hello["lan"] = [f"ws://{ip}:{args.port}" for ip in lan_addresses()]
+    return hello
 
 
 # Replaceable pieces, so the same server can run embedded in the iPad app (no subprocesses there).
-HOOKS = {"hello": default_hello, "session": lambda ws, args: Session(ws, args), "handshake": handshake}
+HOOKS = {"hello": default_hello, "session": lambda ws, args: Session(ws, args), "handshake": handshake, "pty": PtyTerminal}
 
 
 def load_token(new=False):
@@ -601,6 +793,45 @@ def print_pairing(url, token, app_url):
     print("=" * 70 + "\n", flush=True)
 
 
+def setup_nvchad():
+    """One-time install of Neovim + NvChad and what its plugins need (git, ripgrep, node, a C compiler)."""
+    def run(cmd):
+        print("\n$ " + " ".join(cmd), flush=True)
+        try:
+            return subprocess.run(cmd).returncode
+        except FileNotFoundError:
+            print(f"  {cmd[0]} not found")
+            return 127
+    if IS_WINDOWS:
+        if not shutil.which("winget"):
+            print("winget is missing: install 'App Installer' from the Microsoft Store, then run this again.")
+            return 1
+        for pkg in ["Neovim.Neovim", "Git.Git", "BurntSushi.ripgrep.MSVC", "OpenJS.NodeJS.LTS", "zig.zig"]:
+            run(["winget", "install", "--id", pkg, "-e", "--accept-source-agreements", "--accept-package-agreements"])
+        config = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "nvim"
+        git = shutil.which("git") or r"C:\Program Files\Git\cmd\git.exe"
+    elif sys.platform == "darwin":
+        if not shutil.which("brew"):
+            print("Homebrew is missing: install it from https://brew.sh, then run this again.")
+            return 1
+        run(["brew", "install", "neovim", "git", "ripgrep", "node"])
+        config = Path.home() / ".config" / "nvim"
+        git = "git"
+    else:
+        print("Install Neovim 0.10+, git, ripgrep, node and gcc with your package manager, then run this again.")
+        config = Path.home() / ".config" / "nvim"
+        git = "git"
+    if config.exists():
+        print(f"\n{config} already exists: keeping your Neovim configuration.")
+    elif run([git, "clone", "https://github.com/NvChad/starter", str(config)]) == 0:
+        shutil.rmtree(config / ".git", ignore_errors=True)
+        print(f"\nNvChad installed in {config}.")
+    print("\nDone. Open a NEW terminal window (so the new programs are found), start the server,")
+    print("then on the iPad open the computer terminal and type: nvim")
+    print("The first start downloads NvChad's plugins (about a minute).")
+    return 0
+
+
 async def main():
     ap = argparse.ArgumentParser(description="Run PyCode (iPad) programs on this computer.")
     ap.add_argument("--port", type=int, default=8765)
@@ -610,7 +841,16 @@ async def main():
     ap.add_argument("--no-tunnel", action="store_true", help="do not start a cloudflared tunnel")
     ap.add_argument("--app-url", default=APP_URL)
     ap.add_argument("--new-token", action="store_true", help="generate a new secret token (disconnects paired iPads)")
+    ap.add_argument("--lan", action="store_true",
+                    help="also accept direct connections from the home network (no lag in the terminal; "
+                         "unencrypted on the local network, so use it only on a network you trust)")
+    ap.add_argument("--setup-nvchad", action="store_true", help="install Neovim + NvChad on this computer (one time) and exit")
     args = ap.parse_args()
+    if args.setup_nvchad:
+        setup_nvchad()
+        return
+    if args.lan and args.host == "127.0.0.1":
+        args.host = "0.0.0.0"
     token = load_token(args.new_token)
     Path(args.projects).expanduser().mkdir(parents=True, exist_ok=True)
 
@@ -618,7 +858,7 @@ async def main():
     log(f"listening on {args.host}:{args.port} — projects in {Path(args.projects).expanduser()} — python {args.python}")
 
     tunnel = None
-    url = f"ws://{args.host}:{args.port}"
+    url = f"ws://{'127.0.0.1' if args.host == '0.0.0.0' else args.host}:{args.port}"
     if not args.no_tunnel:
         tunnel, turl = await start_tunnel(args.port)
         if turl:
@@ -633,6 +873,12 @@ async def main():
         else:
             print("! cloudflared started but did not report an address; check your internet connection.")
     print_pairing(url, token, args.app_url)
+    if args.lan:
+        addrs = lan_addresses()
+        print(" Home network (direct, used automatically by the iPad app's terminal):", ", ".join(f"ws://{a}:{args.port}" for a in addrs) or "none found")
+        if IS_WINDOWS:
+            print(" If Windows asks whether to allow Python on private networks, choose Allow.")
+        print()
     try:
         async with server:
             await server.serve_forever()

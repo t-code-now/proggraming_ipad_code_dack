@@ -88,6 +88,15 @@ export class RemoteRuntime extends EventTarget {
     return { connected: this.status === "ready" || this.status === "running", status: this.status, host: this.host, version: this.version, platform: this.platform, url: this.config?.url, error: this.lastError };
   }
 
+  /** Home-network addresses a computer reported (pycode_server.py --lan), for direct connections. */
+  lanFor(cfg) {
+    try {
+      return JSON.parse(localStorage.getItem("pycode.lan") || "{}")[cfg?.url] ?? [];
+    } catch {
+      return [];
+    }
+  }
+
   configure(url, token) {
     this.config = { url: normalizeServerUrl(url), token: tokenFromLink(url) ?? tokenFromLink(token) ?? String(token).replace(/\s+/g, "") };
     localStorage.setItem(KEY, JSON.stringify(this.config));
@@ -151,6 +160,11 @@ export class RemoteRuntime extends EventTarget {
           this.version = m.version;
           this.host = m.host;
           this.platform = m.platform;
+          if (Array.isArray(m.lan)) {
+            const lan = JSON.parse(localStorage.getItem("pycode.lan") || "{}");
+            lan[this.config.url] = m.lan;
+            localStorage.setItem("pycode.lan", JSON.stringify(lan));
+          }
           this.lastError = null;
           this.retries = 0;
           this.sent.clear();

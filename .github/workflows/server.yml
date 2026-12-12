@@ -1,0 +1,24 @@
+# Checks pycode_server.py (program runs + the computer terminal used for nvim) on Windows, macOS and Linux.
+name: Computer server
+
+on:
+  push:
+    branches: [main]
+    paths: ["server/**", "tests/**", ".github/workflows/server.yml"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install websockets
+      - run: python tests/test_server_terminal.py
+        timeout-minutes: 10

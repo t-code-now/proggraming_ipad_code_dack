@@ -15,6 +15,7 @@ import { installPythonLanguageFeatures, lsp, formatDocument, goToDefinition, fin
 import { SearchView, PackagesView, SettingsView, ProblemsView, PlotsView } from "./views.js";
 import { SAMPLE_PROJECT } from "./sample.js";
 import { registerServiceWorker } from "./sw-register.js";
+import { PtyView } from "./pty-view.js";
 import { isNativeApp, NATIVE_TOKEN, NATIVE_URL, isSelfTest, nativeLog } from "./native.js";
 import { shareMenu, readShareLink, clearShareHash } from "./share.js";
 import { requestPersistentStorage, backupAll, restoreBackup, installBackupReminder, showStorage } from "./backup.js";
@@ -59,7 +60,7 @@ async function boot() {
     app.classList.toggle("panel-max", layout.panel && layout.panelMax);
     app.style.setProperty("--sidebar-w", `${layout.sidebarW}px`);
     if (layout.panelH) app.style.setProperty("--panel-h", `${layout.panelH}px`);
-    for (const b of document.querySelectorAll(".ab-item")) b.classList.toggle("active", layout.sidebar && b.dataset.view === layout.view);
+    for (const b of document.querySelectorAll(".ab-item[data-view]")) b.classList.toggle("active", layout.sidebar && b.dataset.view === layout.view);
     for (const v of document.querySelectorAll(".view")) v.hidden = v.id !== `view-${layout.view}`;
     for (const t of document.querySelectorAll(".panel-tab")) t.classList.toggle("active", t.dataset.panel === layout.panelView);
     for (const v of document.querySelectorAll(".panel-view")) v.hidden = v.id !== `panel-${layout.panelView}`;
@@ -91,7 +92,7 @@ async function boot() {
     applyLayout();
     if (focus && view === "terminal" && layout.panel) setTimeout(() => terminal.focus(), 30);
   };
-  for (const b of document.querySelectorAll(".ab-item")) b.addEventListener("click", () => showView(b.dataset.view, true));
+  for (const b of document.querySelectorAll(".ab-item[data-view]")) b.addEventListener("click", () => showView(b.dataset.view, true));
   for (const t of document.querySelectorAll(".panel-tab")) t.addEventListener("click", () => showPanel(t.dataset.panel, { focus: true }));
   $("toggle-sidebar").addEventListener("click", () => runCommand("workbench.action.toggleSidebarVisibility"));
   $("toggle-panel").addEventListener("click", () => runCommand("workbench.action.togglePanel"));
@@ -345,6 +346,16 @@ async function boot() {
     if (!python.remote.config) return runCommand("remote.connect");
     python.setTarget("remote");
   });
+  // full-screen terminal on the paired computer (nvim / NvChad)
+  const ptyView = new PtyView(() => {
+    const cfg = isNativeApp ? python.computerConfig : python.remote.config;
+    return cfg ? { ...cfg, lan: python.remote.lanFor?.(cfg) } : null;
+  });
+  registerCommand("terminal.computer", "Terminal: Open Computer Terminal (nvim)", async () => {
+    if (ptyView.show()) return;
+    if (await confirmDialog("The computer terminal runs on your computer (pycode_server.py). Connect to a computer now?", "Connect")) runCommand("remote.connect");
+  });
+  $("ab-pty").addEventListener("click", () => runCommand("terminal.computer"));
   registerCommand("remote.help", "Remote: How to Set Up Your Computer", () => {
     showPanel("terminal");
     terminal.term.write("\r\x1b[2K");

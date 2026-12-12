@@ -76,6 +76,7 @@ export function installKeybindings(context) {
     "keydown",
     (e) => {
       if (e.isComposing) return;
+      if (document.body.classList.contains("pty-open")) return; // every key goes to the computer terminal (nvim)
       const k = eventKey(e);
       const hit = bindings.find((b) => b.key === k && (!b.when || b.when(context, e)));
       if (hit) {
