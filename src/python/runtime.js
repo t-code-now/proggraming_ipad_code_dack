@@ -22,6 +22,10 @@ export class LocalRuntime extends EventTarget {
 
   start() {
     this.worker?.terminate();
+    const pending = this._done;
+    this.busy = false;
+    this._done = null;
+    pending?.({ code: 1, more: false });
     this.setStatus("loading");
     this.worker = new PyWorker({ name: "python" });
     this.ready = new Promise((resolve, reject) => {
@@ -38,6 +42,12 @@ export class LocalRuntime extends EventTarget {
       this.setStatus("error");
       this._readyReject?.(new Error(why));
       this.emit("err", { text: `\n[Python worker crashed: ${why}${where}]\n` });
+      // a run in progress ends with the crash (otherwise Python stays "busy" for good)
+      const done = this._done;
+      this.busy = false;
+      this._done = null;
+      this.waitingInput = false;
+      done?.({ code: 1, more: false });
     };
     this.worker.onmessageerror = (e) => nativeLog("pyodide worker messageerror", String(e.data));
     const msg = { type: "init" };
@@ -207,6 +217,7 @@ export class LocalRuntime extends EventTarget {
   }
   hardStop() {
     const done = this._done;
+    this._done = null;
     this.emit("err", { text: "\n[Execution stopped — Python was restarted]\n" });
     this.busy = false;
     this.start();
@@ -219,6 +230,7 @@ export class LocalRuntime extends EventTarget {
   restart() {
     this.busy = false;
     const done = this._done;
+    this._done = null;
     this.start();
     done?.({ code: 130, more: false });
   }
