@@ -12,6 +12,18 @@
 
 static const int kPort = 8765;
 
+// Set when Python fails to start or its server stops, so the screen can say why.
+static NSString *gPythonError = nil;
+
+static void PythonFailed(NSString *what) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *log = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@".pycode-startup.log"]
+                                              encoding:NSUTF8StringEncoding error:nil];
+    NSString *msg = log.length ? [NSString stringWithFormat:@"%@\n\n%@", what, log] : what;
+    NSLog(@"PyCode: %@", msg);
+    @synchronized ([NSUserDefaults class]) { gPythonError = msg; }
+}
+
 static NSString *AppToken(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     NSString *t = [d stringForKey:@"pycode.token"];
@@ -50,32 +62,46 @@ static void RunPython(NSString *token) {
     config.use_system_logger = 1;
 
     status = Py_PreInitialize(&preconfig);
-    if (PyStatus_Exception(status)) { NSLog(@"PyCode: pre-init failed: %s", status.err_msg); return; }
+    if (PyStatus_Exception(status)) { PythonFailed([NSString stringWithFormat:@"Python pre-init failed: %s", status.err_msg ?: "?"]); return; }
 
     wchar_t *home = Py_DecodeLocale([[res stringByAppendingPathComponent:@"python"] UTF8String], NULL);
     status = PyConfig_SetString(&config, &config.home, home);
     PyMem_RawFree(home);
-    if (PyStatus_Exception(status)) { NSLog(@"PyCode: home failed: %s", status.err_msg); PyConfig_Clear(&config); return; }
+    if (PyStatus_Exception(status)) { PythonFailed([NSString stringWithFormat:@"Python home failed: %s", status.err_msg ?: "?"]); PyConfig_Clear(&config); return; }
 
     status = PyConfig_Read(&config);
-    if (PyStatus_Exception(status)) { NSLog(@"PyCode: read failed: %s", status.err_msg); PyConfig_Clear(&config); return; }
+    if (PyStatus_Exception(status)) { PythonFailed([NSString stringWithFormat:@"Python read failed: %s", status.err_msg ?: "?"]); PyConfig_Clear(&config); return; }
 
     wchar_t *app = Py_DecodeLocale([[res stringByAppendingPathComponent:@"app"] UTF8String], NULL);
     status = PyWideStringList_Insert(&config.module_search_paths, 0, app);
     PyMem_RawFree(app);
-    if (PyStatus_Exception(status)) { NSLog(@"PyCode: path failed: %s", status.err_msg); PyConfig_Clear(&config); return; }
+    if (PyStatus_Exception(status)) { PythonFailed([NSString stringWithFormat:@"Python path failed: %s", status.err_msg ?: "?"]); PyConfig_Clear(&config); return; }
 
     status = Py_InitializeFromConfig(&config);
     PyConfig_Clear(&config);
-    if (PyStatus_Exception(status)) { NSLog(@"PyCode: init failed: %s", status.err_msg); return; }
+    if (PyStatus_Exception(status)) { PythonFailed([NSString stringWithFormat:@"Python init failed: %s", status.err_msg ?: "?"]); return; }
 
-    int rc = PyRun_SimpleString("import pycode_ios\npycode_ios.main_from_env()\n");
-    NSLog(@"PyCode: Python server exited (%d)", rc);
+    // Any exception, even one while importing, is written to Documents/.pycode-startup.log.
+    int rc = PyRun_SimpleString(
+        "import os, sys, traceback\n"
+        "try:\n"
+        "    import pycode_ios\n"
+        "    pycode_ios.main_from_env()\n"
+        "except BaseException:\n"
+        "    _t = traceback.format_exc()\n"
+        "    print(_t, file=sys.stderr)\n"
+        "    try:\n"
+        "        open(os.path.join(os.environ['PYCODE_DATA'], '.pycode-startup.log'), 'w').write(_t)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    raise\n");
+    PythonFailed([NSString stringWithFormat:@"The Python server stopped (code %d).", rc]);
 }
 
 @interface ViewController : UIViewController <WKNavigationDelegate, WKUIDelegate>
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) UITextView *errorView;
 @property (nonatomic, copy) NSString *token;
 @property (nonatomic) NSInteger attempts;
 @end
@@ -130,15 +156,41 @@ static void RunPython(NSString *token) {
     NSURLRequest *req = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:2];
     [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *failure;
+            @synchronized ([NSUserDefaults class]) { failure = gPythonError; }
+            if (failure && err) { [self showError:failure]; return; }
             if (!err && [(NSHTTPURLResponse *)resp statusCode] > 0) {
                 [self loadApp];
             } else if (++self.attempts < 300) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self waitForServer]; });
             } else {
-                self.status.text = @"Python did not start. Close the app and open it again.";
+                [self showError:@"Python did not answer within 30 seconds. Close the app and open it again."];
             }
         });
     }] resume];
+}
+
+- (void)showError:(NSString *)text {
+    self.status.text = @"Python did not start";
+    if (self.errorView) { self.errorView.text = text; return; }
+    UITextView *tv = [[UITextView alloc] init];
+    tv.editable = NO;
+    tv.selectable = YES;  // so the error can be copied and sent
+    tv.text = text;
+    tv.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+    tv.textColor = [UIColor colorWithRed:0.95 green:0.55 blue:0.55 alpha:1];
+    tv.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1];
+    tv.layer.cornerRadius = 8;
+    tv.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:tv];
+    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [tv.topAnchor constraintEqualToAnchor:self.status.bottomAnchor constant:16],
+        [tv.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:24],
+        [tv.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-24],
+        [tv.bottomAnchor constraintEqualToAnchor:g.bottomAnchor constant:-24],
+    ]];
+    self.errorView = tv;
 }
 
 - (void)loadApp {

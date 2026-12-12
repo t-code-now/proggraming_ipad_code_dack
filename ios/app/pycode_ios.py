@@ -35,6 +35,7 @@ from types import SimpleNamespace
 import pycode_server as srv
 
 PORT = 8765
+SITE_DIR = None
 _real_sleep = time.sleep
 
 
@@ -344,7 +345,7 @@ class InProcessSession(srv.Session):
         from pip._internal.cli.main import main as pip_entry  # noqa
         args = list(pip_args)
         if args and args[0] == "install" and "--user" not in args and "--target" not in args:
-            args.insert(1, "--user")
+            args[1:1] = ["--target", SITE_DIR, "--upgrade"]  # iOS has no pip "user" scheme
         os.environ.setdefault("PIP_ONLY_BINARY", ":all:")  # building from source needs a compiler and subprocesses
         os.environ["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
         os.environ["PIP_NO_INPUT"] = "1"
@@ -479,8 +480,20 @@ async def serve(port, token, args):
 
 
 def main_from_env():
-    """Entry point used by the app (main.m), which passes its folders in environment variables."""
-    main(os.environ["PYCODE_WEBROOT"], os.environ["PYCODE_DATA"], os.environ["PYCODE_TOKEN"], int(os.environ.get("PYCODE_PORT", PORT)))
+    """Entry point used by the app (main.m), which passes its folders in environment variables.
+    A startup failure is written to Documents/.pycode-startup.log so the app can show it."""
+    report = Path(os.environ.get("PYCODE_DATA", ".")) / ".pycode-startup.log"
+    try:
+        report.unlink(missing_ok=True)
+        main(os.environ["PYCODE_WEBROOT"], os.environ["PYCODE_DATA"], os.environ["PYCODE_TOKEN"], int(os.environ.get("PYCODE_PORT", PORT)))
+    except BaseException:
+        text = traceback.format_exc()
+        log(text)
+        try:
+            report.write_text(text)
+        except OSError:
+            pass
+        raise
 
 
 def main(webroot, data_dir, token, port=PORT):
@@ -499,12 +512,13 @@ def main(webroot, data_dir, token, port=PORT):
     # pip installs go to a writable "user site" inside the app's Library folder
     userbase = data.parent / "Library" / "PyCodePackages" if (data.parent / "Library").exists() else data / ".packages"
     os.environ["PYTHONUSERBASE"] = str(userbase)
+    user_site = userbase / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}" / "site-packages"
+    user_site.mkdir(parents=True, exist_ok=True)
     site.ENABLE_USER_SITE = True
-    site.USER_BASE = None
-    site.USER_SITE = None
-    user_site = site.getusersitepackages()
-    Path(user_site).mkdir(parents=True, exist_ok=True)
-    site.addsitedir(user_site)
+    site.USER_BASE, site.USER_SITE = str(userbase), str(user_site)
+    site.addsitedir(str(user_site))
+    global SITE_DIR
+    SITE_DIR = str(user_site)
     # pip itself comes from the wheel bundled with ensurepip (zip-importable)
     try:
         import ensurepip

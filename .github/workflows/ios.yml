@@ -99,3 +99,43 @@ jobs:
             --target "${{ github.sha }}" \
             --title "PyCode for iPad (build ${{ github.run_number }})" \
             --notes "Native iPad app. Download PyCode.ipa and install it with Sideloadly (Windows/Mac), AltStore or SideStore. Your files stay when you update or re-sign."
+
+      # Runs the app on an iPad simulator and checks that the embedded Python actually
+      # starts and serves the interface (the IPA above can't be launched on a runner).
+      - name: Build for the iPad simulator
+        run: |
+          set -o pipefail
+          xcodebuild -project ios/PyCode.xcodeproj -scheme PyCode -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build-sim \
+            CODE_SIGNING_ALLOWED=NO build | tail -n 60
+
+      - name: Start the app in the simulator and check Python
+        timeout-minutes: 15
+        run: |
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          devs = [d for rt, ds in json.load(sys.stdin)['devices'].items() if 'iOS' in rt for d in ds]
+          ipads = [d for d in devs if 'iPad' in d['name']] or devs
+          print(ipads[-1]['udid'])")
+          echo "Simulator: $DEVICE"
+          xcrun simctl boot "$DEVICE"
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcrun simctl install "$DEVICE" build-sim/Build/Products/Debug-iphonesimulator/PyCode.app
+          xcrun simctl launch "$DEVICE" com.pycode.ipad
+          ok=""
+          for i in $(seq 1 120); do
+            if curl -fsS -o /tmp/index.html http://127.0.0.1:8765/; then ok=1; break; fi
+            sleep 1
+          done
+          DATA=$(xcrun simctl get_app_container "$DEVICE" com.pycode.ipad data || true)
+          if [ -z "$ok" ]; then
+            echo "::error::Python did not start in the simulator"
+            cat "$DATA/Documents/.pycode-startup.log" 2>/dev/null || echo "(no startup log)"
+            xcrun simctl spawn "$DEVICE" log show --last 5m --style compact \
+              --predicate 'process == "PyCode"' | tail -n 200
+            exit 1
+          fi
+          grep -q "<div" /tmp/index.html
+          curl -fsS -D - -o /dev/null http://127.0.0.1:8765/ | grep -i "cross-origin-embedder-policy"
+          echo "Python started and is serving the interface."
+          ls "$DATA/Documents"
