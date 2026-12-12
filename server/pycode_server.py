@@ -493,7 +493,7 @@ class PtyTerminal:
                     await self.out(f"Could not install pywinpty:\r\n{r.stderr}\r\nRun: {sys.executable} -m pip install pywinpty\r\n")
                     return False
                 from winpty import PtyProcess
-            self.proc = PtyProcess.spawn(subprocess.list2cmdline(argv), cwd=str(self.cwd), env=self.env(), dimensions=(self.rows, self.cols))
+            self.proc = PtyProcess.spawn(argv, cwd=str(self.cwd), env=self.env(), dimensions=(self.rows, self.cols))
             asyncio.ensure_future(self.pump_windows())
         else:
             import pty
