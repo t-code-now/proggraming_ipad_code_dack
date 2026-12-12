@@ -18,8 +18,8 @@ export async function bootPyodide(extra = {}) {
 }
 
 /** Mirror project files into the Emscripten FS. files: [{path, content|data}] */
-export function writeProjectFiles(py, files, { prune = true } = {}) {
-  const wanted = new Set();
+export function writeProjectFiles(py, files, { prune = true, keep = null } = {}) {
+  const wanted = new Set((keep ?? []).map((p) => `${PROJECT_DIR}/${p}`));
   for (const f of files) {
     const full = `${PROJECT_DIR}/${f.path}`;
     wanted.add(full);

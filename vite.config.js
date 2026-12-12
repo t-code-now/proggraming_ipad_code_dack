@@ -35,9 +35,6 @@ function precacheManifest() {
 
 export default defineConfig({
   base,
-  resolve: {
-    alias: { "monaco-esm": fileURLToPath(new URL("./node_modules/monaco-editor/esm/vs", import.meta.url)) },
-  },
   worker: { format: "es" },
   build: { target: "safari16", chunkSizeWarningLimit: 6000, assetsInlineLimit: 0 },
   server: {

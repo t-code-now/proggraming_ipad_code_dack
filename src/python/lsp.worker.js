@@ -20,6 +20,14 @@ jedi.settings.add_bracket_after_function = False
 def _script(code, path):
     return jedi.Script(code, path=os.path.join(PROJECT, path), project=_project, environment=_env)
 
+def read_module(p):
+    if ".zip/" in p:
+        import zipfile
+        archive, inner = p.split(".zip/", 1)
+        return zipfile.ZipFile(archive + ".zip").read(inner).decode("utf-8", "replace")
+    with open(p, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
 def _rel(p):
     p = str(p) if p else ""
     return p[len(PROJECT) + 1:] if p.startswith(PROJECT + "/") else None
@@ -181,7 +189,8 @@ async function format({ code, lineLength }) {
 
 const methods = {
   init,
-  sync: ({ files }) => (writeProjectFiles(py, files), true),
+  // only changed files are sent; `paths` lists every project file so deleted ones are pruned
+  sync: ({ files, paths }) => (writeProjectFiles(py, files, { keep: paths }), true),
   complete: (p) => call("complete", p.code, p.path, p.line, p.col),
   resolve: (p) => call("resolve", p.code, p.path, p.line, p.col, p.name),
   hover: (p) => call("hover", p.code, p.path, p.line, p.col),
@@ -193,18 +202,28 @@ const methods = {
   rename: (p) => call("rename", p.code, p.path, p.line, p.col, p.newName),
   diagnostics: (p) => call("diagnostics", p.code, p.path),
   format,
-  readModule: ({ path }) => py.FS.readFile(path, { encoding: "utf8" }),
+  readModule: ({ path }) => call("read_module", path),
 };
 
-// Requests are handled one by one; stale ones of the same kind are skipped.
+// Requests are handled one by one. Interactive requests (completion, signatures, hover…) jump
+// ahead of background work (diagnostics, file sync), and stale requests of the same kind are skipped.
+const BACKGROUND = new Set(["diagnostics", "sync", "symbols"]);
 const pending = [];
 let busy = false;
+function next() {
+  let i = pending.findIndex((m) => !BACKGROUND.has(m.method));
+  if (i < 0) i = 0;
+  return pending.splice(i, 1)[0];
+}
 async function pump() {
   if (busy) return;
   busy = true;
   while (pending.length) {
-    const msg = pending.shift();
-    if (msg.cancellable && pending.some((m) => m.method === msg.method && m.cancellable)) {
+    const msg = next();
+    const stale =
+      (msg.cancellable && pending.some((m) => m.method === msg.method && m.cancellable)) ||
+      (msg.method === "diagnostics" && pending.some((m) => m.method === "diagnostics" && m.params?.path === msg.params?.path));
+    if (stale) {
       self.postMessage({ id: msg.id, cancelled: true });
       continue;
     }
@@ -214,6 +233,8 @@ async function pump() {
     } catch (e) {
       self.postMessage({ id: msg.id, error: String(e?.message ?? e).split("\n").filter(Boolean).slice(-1)[0] });
     }
+    // let newer messages arrive before choosing the next one
+    await new Promise((r) => setTimeout(r, 0));
   }
   busy = false;
 }

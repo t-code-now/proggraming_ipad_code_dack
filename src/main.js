@@ -7,11 +7,11 @@ import {
   el, icon, registerCommand, runCommand, allCommands, installKeybindings, prettyKey, quickPick, closeQuickPick,
   initQuickInput, prompt, confirmDialog, notify, contextMenu, fuzzyMatch,
 } from "./ui.js";
-import { editors, monaco, pathFor, uriFor } from "./editor/editor.js";
+import { editors, isPython } from "./editor/editor.js";
 import { Explorer } from "./explorer.js";
 import { TerminalView } from "./terminal.js";
 import { python } from "./python/runner.js";
-import { installPythonLanguageFeatures, lsp } from "./python/lsp.js";
+import { installPythonLanguageFeatures, lsp, formatDocument, goToDefinition, findReferences, renameSymbol } from "./python/lsp.js";
 import { SearchView, PackagesView, SettingsView, ProblemsView, PlotsView } from "./views.js";
 import { SAMPLE_PROJECT } from "./sample.js";
 import { registerServiceWorker } from "./sw-register.js";
@@ -139,30 +139,24 @@ async function boot() {
   /* ---------------- running Python ---------------- */
   const runtimeMarkers = new Set();
   const clearRuntimeMarkers = () => {
-    for (const p of runtimeMarkers) {
-      const m = monaco.editor.getModel(uriFor(p));
-      if (m) monaco.editor.setModelMarkers(m, "runtime", []);
-    }
+    for (const p of runtimeMarkers) editors.setMarkers(p, "runtime", []);
     runtimeMarkers.clear();
   };
   python.addEventListener("error", (e) => {
-    const { file, line, col, message } = e.detail;
+    const { file, line, message } = e.detail;
     if (!vfs.exists(file)) return;
-    const model = editors.getModel(file);
-    const lineLen = model.getLineMaxColumn(Math.min(line, model.getLineCount()));
-    const startCol = Math.max(model.getLineFirstNonWhitespaceColumn(line) || 1, 1);
-    monaco.editor.setModelMarkers(model, "runtime", [
-      { startLineNumber: line, startColumn: startCol, endLineNumber: line, endColumn: lineLen, message, severity: monaco.MarkerSeverity.Error, source: "Runtime" },
-    ]);
+    const d = editors.getDoc(file);
+    const text = d.lineText(line);
+    const startCol = (text.match(/^\s*/)[0].length || 0) + 1;
+    editors.setMarkers(file, "runtime", [{ line, col: startCol, endLine: line, endCol: text.length + 1, message, severity: "error", source: "Runtime" }]);
     runtimeMarkers.add(file);
-    const sub = model.onDidChangeContent(() => {
-      monaco.editor.setModelMarkers(model, "runtime", []);
-      sub.dispose();
-    });
-    if (editors.active === file) {
-      editors.editor.revealLineInCenterIfOutsideViewport(line);
-      editors.editor.setPosition({ lineNumber: line, column: startCol });
-    }
+    const clear = (ev) => {
+      if (ev.detail.path !== file) return;
+      editors.setMarkers(file, "runtime", []);
+      editors.removeEventListener("content", clear);
+    };
+    editors.addEventListener("content", clear);
+    if (editors.active === file) editors.setCursor(line, startCol);
   });
   plots.onNew = () => {
     if (layout.panelView !== "plots") showPanel("plots");
@@ -199,14 +193,12 @@ async function boot() {
     }
   });
   registerCommand("python.execSelectionInTerminal", "Python: Run Selection/Line in Python Terminal", async () => {
-    const ed = editors.editor;
-    const model = ed.getModel();
-    if (!model || python.status === "running") return;
-    const sel = ed.getSelection();
-    let code = model.getValueInRange(sel);
-    if (sel.isEmpty()) {
-      code = model.getLineContent(sel.startLineNumber);
-      ed.setPosition({ lineNumber: Math.min(sel.startLineNumber + 1, model.getLineCount()), column: 1 });
+    if (!editors.activeDoc || python.status === "running") return;
+    const sel = editors.selection();
+    let code = sel.text;
+    if (sel.empty) {
+      code = editors.lineText(sel.line);
+      editors.setCursor(Math.min(sel.line + 1, editors.lineCount()), 1, { center: false });
     }
     if (!code.trim()) return;
     showPanel("terminal");
@@ -220,7 +212,7 @@ async function boot() {
     const body = lines.map((l) => l.slice(indent));
     if (body.length > 1 && /^\s/.test(body[body.length - 1])) body.push("");
     terminal.onData(body.join("\r") + "\r");
-  }, { key: "Shift+Enter", when: () => editors.editor.hasTextFocus() && editors.editor.getModel()?.getLanguageId() === "python" });
+  }, { key: "Shift+Enter", when: () => editors.hasFocus() && isPython(editors.active) });
   $("run-btn").addEventListener("click", () => runCommand("python.runFile"));
   $("stop-btn").addEventListener("click", () => runCommand("python.stop"));
   terminal.onRunState = (running) => {
@@ -391,20 +383,23 @@ async function boot() {
   const sbLang = $("sb-lang");
   const sbIndent = $("sb-indent");
   const sbEnc = $("sb-encoding");
+  let statusFrame = 0;
   const updateStatus = () => {
-    const model = editors.editor.getModel();
-    const show = !!model;
-    sbCursor.hidden = sbLang.hidden = sbIndent.hidden = sbEnc.hidden = !show;
-    if (!show) return;
-    const pos = editors.editor.getPosition();
-    const sel = editors.editor.getSelection();
-    const selLen = sel && !sel.isEmpty() ? model.getValueInRange(sel).length : 0;
-    sbCursor.textContent = `Ln ${pos?.lineNumber ?? 1}, Col ${pos?.column ?? 1}${selLen ? ` (${selLen} selected)` : ""}`;
-    sbIndent.textContent = `Spaces: ${model.getOptions().tabSize}`;
-    sbLang.textContent = editors.languageName(pathFor(model.uri) ?? model.uri.path);
+    if (statusFrame) return;
+    statusFrame = requestAnimationFrame(() => {
+      statusFrame = 0;
+      const show = !!editors.activeDoc;
+      sbCursor.hidden = sbLang.hidden = sbIndent.hidden = sbEnc.hidden = !show;
+      if (!show) return;
+      const pos = editors.cursor();
+      const sel = editors.selection();
+      const selLen = sel.to - sel.from;
+      sbCursor.textContent = `Ln ${pos.line}, Col ${pos.col}${selLen ? ` (${selLen} selected)` : ""}`;
+      sbIndent.textContent = `Spaces: ${settings.get("editor.tabSize")}`;
+      sbLang.textContent = editors.languageName(editors.active);
+    });
   };
-  editors.editor.onDidChangeCursorSelection(updateStatus);
-  editors.editor.onDidChangeModel(updateStatus);
+  editors.addEventListener("cursor", updateStatus);
   sbCursor.addEventListener("click", () => runCommand("workbench.action.gotoLine"));
   sbIndent.addEventListener("click", () => showView("settings"));
   $("sb-problems").addEventListener("click", () => showPanel("problems", { toggle: true }));
@@ -471,21 +466,21 @@ async function boot() {
     layout.panel = !layout.panel;
     applyLayout();
     if (layout.panel && layout.panelView === "terminal") terminal.focus();
-    else if (!layout.panel) editors.editor.focus();
+    else if (!layout.panel) editors.focus();
   }, { key: "CtrlCmd+J" });
   registerCommand("workbench.action.toggleMaximizedPanel", "View: Toggle Maximized Panel", () => ((layout.panel = true), (layout.panelMax = !layout.panelMax), applyLayout()));
   registerCommand("workbench.action.terminal.toggleTerminal", "View: Toggle Terminal", () => {
     if (layout.panel && layout.panelView === "terminal" && document.activeElement?.closest?.("#panel-terminal")) {
       layout.panel = false;
       applyLayout();
-      editors.editor.focus();
+      editors.focus();
     } else showPanel("terminal", { focus: true });
   }, { key: ["Ctrl+`", "CtrlCmd+`", "Ctrl+'"] });
   registerCommand("workbench.action.terminal.clear", "Terminal: Clear", () => terminal.clear());
   registerCommand("workbench.view.explorer", "View: Show Explorer", () => showView("explorer"), { key: "CtrlCmd+Shift+E" });
   registerCommand("workbench.view.search", "View: Show Search", () => {
     showView("search");
-    const sel = editors.editor.getModel() && editors.editor.getModel().getValueInRange(editors.editor.getSelection());
+    const sel = editors.activeDoc ? editors.selection().text : "";
     search.focus(sel && !sel.includes("\n") ? sel : "");
   }, { key: "CtrlCmd+Shift+F" });
   registerCommand("workbench.view.packages", "View: Show Python Packages", () => showView("packages"), { key: "CtrlCmd+Shift+X" });
@@ -501,8 +496,7 @@ async function boot() {
   registerCommand("editor.action.fontZoomIn", "View: Zoom In (Editor Font)", () => settings.set("editor.fontSize", Math.min(40, settings.get("editor.fontSize") + 1)), { key: ["CtrlCmd+=", "CtrlCmd+Shift+="] });
   registerCommand("editor.action.fontZoomOut", "View: Zoom Out (Editor Font)", () => settings.set("editor.fontSize", Math.max(8, settings.get("editor.fontSize") - 1)), { key: "CtrlCmd+-" });
   registerCommand("editor.action.toggleWordWrap", "View: Toggle Word Wrap", () => settings.set("editor.wordWrap", settings.get("editor.wordWrap") === "off" ? "on" : "off"), { key: "Alt+Z" });
-  registerCommand("editor.toggleMinimap", "View: Toggle Minimap", () => settings.set("editor.minimap.enabled", !settings.get("editor.minimap.enabled")));
-  registerCommand("editor.action.formatDocument", "Format Document (Black)", () => editors.editor.getAction("editor.action.formatDocument")?.run(), { key: "Shift+Alt+F" });
+  registerCommand("editor.action.formatDocument", "Format Document (Black)", () => formatDocument(), { key: "Shift+Alt+F" });
   registerCommand("workbench.action.keybindings", "Preferences: Open Keyboard Shortcuts", () =>
     quickPick({
       placeholder: "Keyboard Shortcuts",
@@ -523,34 +517,25 @@ async function boot() {
   installBackupReminder();
 
   // Sharing
-  const modelText = (p) => monaco.editor.getModel(uriFor(p))?.getValue();
+  const modelText = (p) => editors.text(p);
   registerCommand("workbench.action.share", "Share…", async (path) => {
     const target = typeof path === "string" ? path : editors.active && !editors.active.startsWith("lib:") ? editors.active : null;
     await shareMenu(target, modelText);
   }, { key: "Alt+S" });
   $("share-btn").addEventListener("click", () => runCommand("workbench.action.share"));
-  editors.editor.addAction({
-    id: "pycode.share",
-    label: "Share…",
-    contextMenuGroupId: "9_cutcopypaste",
-    contextMenuOrder: 10,
-    run: () => runCommand("workbench.action.share"),
-  });
-  editors.editor.addAction({
-    id: "pycode.run",
-    label: "Run Python File",
-    contextMenuGroupId: "navigation",
-    contextMenuOrder: 0,
-    precondition: undefined,
-    run: () => runCommand("python.runFile"),
-  });
-  editors.editor.addAction({
-    id: "pycode.runSelection",
-    label: "Run Selection/Line in Python Terminal",
-    contextMenuGroupId: "navigation",
-    contextMenuOrder: 0.5,
-    run: () => runCommand("python.execSelectionInTerminal"),
-  });
+  editors.contextItems.unshift(() =>
+    editors.activeDoc && !editors.activeDoc.readOnly && isPython(editors.active)
+      ? [
+          { label: "Run Python File", key: "F5", run: () => runCommand("python.runFile") },
+          { label: "Run Selection/Line in Python Terminal", key: "Shift+Enter", run: () => runCommand("python.execSelectionInTerminal") },
+        ]
+      : [],
+  );
+  editors.contextItems.push(() => (editors.activeDoc && !editors.activeDoc.readOnly ? [{ label: "Share…", run: () => runCommand("workbench.action.share") }] : []));
+  registerCommand("actions.find", "Find", () => editors.openFind(), { key: "CtrlCmd+F", when: () => !!editors.activeDoc && !document.activeElement?.closest?.("#panel-terminal, .quick-input") });
+  registerCommand("editor.action.revealDefinition", "Go to Definition", () => editors.activeDoc && goToDefinition());
+  registerCommand("editor.action.goToReferences", "Find All References", () => editors.activeDoc && findReferences());
+  registerCommand("editor.action.rename", "Rename Symbol", () => editors.activeDoc && renameSymbol());
 
   // Workspaces
   registerCommand("workbench.switchWorkspace", "Workspaces: Switch Workspace…", async () => {
@@ -642,10 +627,7 @@ async function boot() {
   async function openPalette(prefix) {
     let symbols = null;
     let symbolsFor = null;
-    const editorActions = () =>
-      editors.editor.getModel()
-        ? editors.editor.getSupportedActions().filter((a) => a.label && a.isSupported()).map((a) => ({ id: `monaco:${a.id}`, title: a.label, run: () => a.run() }))
-        : [];
+    const editorActions = () => [];
     const r = await quickPick({
       value: prefix,
       placeholder: "Search files by name (append : to go to line or @ to go to symbol)",
@@ -664,18 +646,18 @@ async function boot() {
           return cmds.map((c) => ({ label: c.title, keybinding: prettyKey(c.key), id: c.id, run: c.run, description: rec.includes(c.id) && !v.slice(1).trim() ? "recently used" : "" }));
         }
         if (v.startsWith(":")) {
-          const model = editors.editor.getModel();
-          if (!model) return [{ label: "Open a text editor first to go to a line." }];
+          if (!editors.activeDoc) return [{ label: "Open a text editor first to go to a line." }];
           const [ln, col] = v.slice(1).split(/[:,]/).map((n) => parseInt(n, 10));
-          const pos = editors.editor.getPosition();
-          return [{ label: ln ? `Go to line ${ln}${col ? `, character ${col}` : ""}` : `Current Line: ${pos.lineNumber}, Character: ${pos.column}. Type a line number between 1 and ${model.getLineCount()} to navigate to.`, goto: ln ? { line: ln, col: col || 1 } : null }];
+          const pos = editors.cursor();
+          return [{ label: ln ? `Go to line ${ln}${col ? `, character ${col}` : ""}` : `Current Line: ${pos.line}, Character: ${pos.col}. Type a line number between 1 and ${editors.lineCount()} to navigate to.`, goto: ln ? { line: ln, col: col || 1 } : null }];
         }
         if (v.startsWith("@")) {
-          const model = editors.editor.getModel();
-          if (!model) return [{ label: "Open a text editor first to go to a symbol." }];
-          if (symbolsFor !== model.getVersionId()) {
-            symbolsFor = model.getVersionId();
-            symbols = await lsp.request("symbols", { code: model.getValue(), path: pathFor(model.uri) ?? "x.py" }, false).catch(() => []);
+          const d = editors.activeDoc;
+          if (!d) return [{ label: "Open a text editor first to go to a symbol." }];
+          const code = editors.text(editors.active);
+          if (symbolsFor !== code) {
+            symbolsFor = code;
+            symbols = await lsp.request("symbols", { code, path: editors.active.startsWith("lib:") ? "lib.py" : editors.active }, false).catch(() => []);
           }
           return (symbols ?? []).map((s) => ({ label: s.name, description: s.container, icon: s.type === "class" ? "symbol-class" : s.type === "function" ? "symbol-method" : "symbol-variable", goto: { line: s.line, col: s.col } }));
         }
@@ -697,9 +679,8 @@ async function boot() {
           setTimeout(() => item.run(), 0);
         } else if (item.goto) {
           setTimeout(() => {
-            editors.editor.setPosition({ lineNumber: item.goto.line, column: item.goto.col });
-            editors.editor.revealLineInCenter(item.goto.line);
-            editors.editor.focus();
+            editors.setCursor(item.goto.line, item.goto.col);
+            editors.focus();
           }, 0);
         } else if (item.path) {
           editors.open(item.path, { pin: true });
@@ -710,7 +691,7 @@ async function boot() {
   }
 
   installKeybindings({});
-  window.__pycode = { editors, python, lsp, monaco, vfs, terminal, runBackup: backupAll, runRestore: () => restoreBackup() };
+  window.__pycode = { editors, python, lsp, vfs, terminal, runBackup: backupAll, runRestore: () => restoreBackup() };
 
   /* ---------------- extra keys bar ---------------- */
   setupKeybar(terminal);
@@ -755,7 +736,7 @@ async function boot() {
 function setupKeybar(terminal) {
   const bar = $("keybar");
   let lastFocus = "editor";
-  editors.editor.onDidFocusEditorText(() => (lastFocus = "editor"));
+  editors.view.contentDOM.addEventListener("focus", () => (lastFocus = "editor"));
   $("panel-terminal").addEventListener("focusin", () => (lastFocus = "terminal"));
 
   const send = (kind, value) => {
@@ -764,21 +745,11 @@ function setupKeybar(terminal) {
       terminal.onData(kind === "text" ? value : seq ?? "");
       return;
     }
-    const ed = editors.editor;
-    if (!ed.getModel()) return;
-    ed.focus();
-    if (kind === "text") ed.trigger("keybar", "type", { text: value });
-    else {
-      const cmd = {
-        left: "cursorLeft", right: "cursorRight", up: "cursorUp", down: "cursorDown", tab: "tab", outdent: "outdent",
-        home: "cursorHome", end: "cursorEnd", undo: "undo", redo: "redo",
-      }[value];
-      if (value === "esc") ed.trigger("keybar", "hideSuggestWidget", {});
-      else if (value === "comment") ed.getAction("editor.action.commentLine")?.run();
-      else if (value === "suggest") ed.trigger("keybar", "editor.action.triggerSuggest", {});
-      else if (cmd === "undo" || cmd === "redo") ed.trigger("keybar", cmd, null);
-      else if (cmd) ed.trigger("keybar", cmd, {});
-    }
+    if (!editors.activeDoc) return;
+    if (kind === "text") {
+      editors.focus();
+      editors.insert(value);
+    } else editors.key(value);
   };
   const keys = [
     ["Esc", "key", "esc", "wide"], ["Tab", "key", "tab", "wide"], ["⇤", "key", "outdent"],

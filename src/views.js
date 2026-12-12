@@ -3,7 +3,7 @@ import { vfs, basename, dirname } from "./vfs.js";
 import { el, icon, fileIcon, escapeHtml, notify, confirmDialog } from "./ui.js";
 import { settings, SCHEMA } from "./settings.js";
 import { python } from "./python/runner.js";
-import { monaco, editors, pathFor } from "./editor/editor.js";
+import { editors } from "./editor/editor.js";
 
 /* ====================== Search ====================== */
 export class SearchView {
@@ -68,10 +68,7 @@ export class SearchView {
     return pats.some((p) => new RegExp("^" + p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "§").replace(/\*/g, "[^/]*").replace(/§/g, ".*").replace(/\?/g, ".") + "$").test(path) || new RegExp("(^|/)" + p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*") + "$").test(path));
   }
   text(path) {
-    const m = monaco.editor.getModel(monaco.Uri.from({ scheme: "file", path: "/" + path }));
-    if (m) return m.getValue();
-    const v = vfs.read(path);
-    return typeof v === "string" ? v : null;
+    return editors.text(path);
   }
   run() {
     this.body.innerHTML = "";
@@ -135,9 +132,8 @@ export class SearchView {
       const text = this.text(f.path);
       const next = text.replace(re, this.opts.regex ? repl : () => repl);
       if (next === text) continue;
-      const m = monaco.editor.getModel(monaco.Uri.from({ scheme: "file", path: "/" + f.path }));
-      if (m) {
-        m.pushEditOperations([], [{ range: m.getFullModelRange(), text: next }], () => null);
+      if (editors.docs.has(f.path)) {
+        editors.replaceText(f.path, next);
         await editors.save(f.path);
       } else vfs.write(f.path, next);
     }
@@ -244,24 +240,25 @@ export class ProblemsView {
   constructor(root) {
     this.root = root;
     this.runtimeErrors = [];
-    monaco.editor.onDidChangeMarkers(() => this.update());
+    let pending = 0;
+    editors.addEventListener("markers", () => {
+      if (!pending) pending = requestAnimationFrame(() => ((pending = 0), this.update()));
+    });
     this.update();
   }
   markers() {
-    return monaco.editor
-      .getModelMarkers({})
-      .filter((m) => m.resource.scheme === "file" && m.severity >= monaco.MarkerSeverity.Warning);
+    return editors.allMarkers().filter((m) => m.severity === "error" || m.severity === "warning");
   }
   stateFor(path, isDir) {
     const list = this.cache ?? [];
     const match = (p) => (isDir ? p.startsWith(path + "/") : p === path);
-    if (list.some((m) => match(pathFor(m.resource)) && m.severity === monaco.MarkerSeverity.Error)) return "error";
-    if (list.some((m) => match(pathFor(m.resource)) && m.severity === monaco.MarkerSeverity.Warning)) return "warning";
+    if (list.some((m) => match(m.path) && m.severity === "error")) return "error";
+    if (list.some((m) => match(m.path) && m.severity === "warning")) return "warning";
     return null;
   }
   update() {
     const list = (this.cache = this.markers());
-    const errors = list.filter((m) => m.severity === monaco.MarkerSeverity.Error).length;
+    const errors = list.filter((m) => m.severity === "error").length;
     const warnings = list.length - errors;
     document.getElementById("sb-problems").innerHTML = "";
     document.getElementById("sb-problems").append(icon("error"), ` ${errors} `, icon("warning"), ` ${warnings}`);
@@ -273,17 +270,18 @@ export class ProblemsView {
     if (!list.length) return this.root.append(el("div", { class: "empty-note" }, "No problems have been detected in the workspace."));
     const byFile = new Map();
     for (const m of list) {
-      const p = pathFor(m.resource);
+      const p = m.path;
       if (!byFile.has(p)) byFile.set(p, []);
       byFile.get(p).push(m);
     }
     for (const [p, ms] of [...byFile].sort()) {
       this.root.append(el("div", { class: "tree-row problem-file", style: { paddingLeft: "12px" } }, icon("chevron-down"), fileIcon(p), el("span", { class: "label" }, basename(p), el("span", { class: "meta" }, dirname(p))), el("span", { class: "badge" }, String(ms.length))));
-      for (const m of ms.sort((a, b) => b.severity - a.severity || a.startLineNumber - b.startLineNumber)) {
+      const rank = (m) => (m.severity === "error" ? 0 : 1);
+      for (const m of ms.sort((a, b) => rank(a) - rank(b) || a.line - b.line)) {
         const row = el("div", { class: "tree-row problem-row" },
-          icon(m.severity === monaco.MarkerSeverity.Error ? "error" : "warning"),
-          el("span", { class: "label" }, m.message, el("span", { class: "meta" }, `${m.source ?? ""} [Ln ${m.startLineNumber}, Col ${m.startColumn}]`)));
-        row.addEventListener("click", () => editors.open(p, { pin: true, selection: { line: m.startLineNumber, col: m.startColumn, endLine: m.endLineNumber, endCol: m.endColumn } }));
+          icon(m.severity === "error" ? "error" : "warning"),
+          el("span", { class: "label" }, m.message, el("span", { class: "meta" }, `${m.source ?? ""} [Ln ${m.line}, Col ${m.col}]`)));
+        row.addEventListener("click", () => editors.open(p, { pin: true, selection: { line: m.line, col: m.col, endLine: m.endLine ?? m.line, endCol: m.endCol ?? m.col } }));
         this.root.append(row);
       }
     }

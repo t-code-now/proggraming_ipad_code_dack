@@ -1139,12 +1139,199 @@ textarea:focus {
   letter-spacing: 0.1em;
 }
 
-/* Monaco tweaks */
-.monaco-editor .squiggly-inline-unused {
+/* CodeMirror editor */
+#monaco .cm-editor {
+  height: 100%;
+  outline: none;
+}
+#monaco .cm-editor.cm-focused {
+  outline: none;
+}
+#monaco .cm-scroller {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.cm-unnecessary {
+  opacity: 0.55;
+  text-decoration: none !important;
+  background: none !important;
+}
+.cm-lintRange-error {
+  background-image: none !important;
+  text-decoration: underline wavy #f14c4c;
+  text-decoration-skip-ink: none;
+  text-underline-offset: 3px;
+}
+.cm-lintRange-warning {
+  background-image: none !important;
+  text-decoration: underline wavy #cca700;
+  text-decoration-skip-ink: none;
+  text-underline-offset: 3px;
+}
+.cm-lintRange-info {
+  background-image: none !important;
+  text-decoration: underline dotted #3794ff;
+}
+.cm-gutter-lint {
+  width: 12px;
+}
+.cm-gutter-lint .cm-gutterElement {
+  padding: 0 2px;
+}
+.cm-lint-marker {
+  width: 8px;
+  height: 8px;
+  content: none;
+}
+.cm-tooltip-lint {
+  padding: 0;
+}
+.cm-diagnostic-error {
+  border-left: 3px solid #f14c4c;
+}
+.cm-diagnostic-warning {
+  border-left: 3px solid #cca700;
+}
+.cm-diagnosticAction {
+  background: var(--accent, #0078d4);
+  border-radius: 2px;
+  padding: 2px 8px;
+  margin-left: 8px;
+  font-size: 12px;
+}
+.cm-diagnosticSource {
   opacity: 0.6;
 }
-.monaco-editor .error-line-highlight {
-  background: rgba(241, 76, 76, 0.12);
+.cm-foldGutter .codicon {
+  font-size: 14px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.cm-gutters:hover .cm-foldGutter .codicon,
+.cm-foldGutter .codicon-chevron-right {
+  opacity: 1;
+}
+/* completion list icons in VS Code colors */
+.cm-completionIcon {
+  width: 1.2em;
+  opacity: 1;
+  padding-right: 0.4em;
+}
+.cm-completionIcon-function::after,
+.cm-completionIcon-method::after {
+  content: "ƒ";
+  color: #b180d7;
+}
+.cm-completionIcon-class::after {
+  content: "◆";
+  color: #ee9d28;
+}
+.cm-completionIcon-variable::after {
+  content: "𝑥";
+  color: #75beff;
+}
+.cm-completionIcon-property::after {
+  content: "▪";
+  color: #75beff;
+}
+.cm-completionIcon-keyword::after {
+  content: "⌘";
+  color: var(--fg-muted);
+  font-size: 0.85em;
+}
+.cm-completionIcon-namespace::after {
+  content: "{}";
+  color: var(--fg-muted);
+  font-size: 0.85em;
+}
+.cm-completionIcon-constant::after {
+  content: "π";
+  color: #75beff;
+}
+.cm-completionIcon-text::after {
+  content: "abc";
+  font-size: 0.7em;
+  color: var(--fg-muted);
+}
+/* hover / signature help */
+.py-doc {
+  max-width: 520px;
+  max-height: 320px;
+  overflow: auto;
+  padding: 4px 0;
+  font-size: 12.5px;
+}
+.py-sig {
+  margin: 0;
+  padding: 4px 10px;
+  font-family: var(--editor-font);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.py-doc-text {
+  padding: 6px 10px 4px;
+  white-space: pre-wrap;
+  border-top: 1px solid var(--border);
+  color: var(--fg-muted);
+}
+.py-signature {
+  padding: 4px 10px;
+  font-family: var(--editor-font);
+  font-size: 12.5px;
+  max-width: 560px;
+}
+.py-signature b {
+  color: #2aaaff;
+  font-weight: 600;
+  text-decoration: underline;
+}
+.py-signature-doc {
+  margin-top: 4px;
+  font-family: var(--font);
+  color: var(--fg-muted);
+  white-space: pre-wrap;
+}
+/* find / replace panel, VS Code style */
+.cm-panel.cm-search {
+  padding: 6px 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  align-items: center;
+  font-size: 12px;
+}
+.cm-panel.cm-search input.cm-textfield {
+  background: var(--input-bg, #313131);
+  color: var(--fg);
+  border: 1px solid var(--border-strong, #3c3c3c);
+  border-radius: 2px;
+  padding: 3px 6px;
+  font-size: 13px;
+  min-width: 170px;
+}
+.cm-panel.cm-search input.cm-textfield:focus {
+  outline: 1px solid var(--accent, #0078d4);
+  border-color: var(--accent, #0078d4);
+}
+.cm-panel.cm-search button.cm-button {
+  background: var(--btn2-bg, #313131);
+  background-image: none;
+  color: var(--fg);
+  border: 1px solid var(--border-strong, #3c3c3c);
+  border-radius: 2px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+.cm-panel.cm-search label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--fg-muted);
+}
+.cm-panel.cm-search button[name="close"] {
+  color: var(--fg);
+  font-size: 18px;
+  right: 8px;
 }
 
 /* Compact layout on narrower screens (iPad portrait / split view) */
