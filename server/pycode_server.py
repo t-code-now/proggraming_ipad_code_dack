@@ -826,8 +826,17 @@ def setup_nvchad():
         if not shutil.which("winget"):
             print("winget is missing: install 'App Installer' from the Microsoft Store, then run this again.")
             return 1
+        failed = []
         for pkg in ["Neovim.Neovim", "Git.Git", "BurntSushi.ripgrep.MSVC", "OpenJS.NodeJS.LTS", "zig.zig"]:
-            run(["winget", "install", "--id", pkg, "-e", "--accept-source-agreements", "--accept-package-agreements"])
+            # (winget exits non-zero also when the package is already installed)
+            if run(["winget", "install", "--id", pkg, "-e", "--accept-source-agreements", "--accept-package-agreements"]) not in (0, -1978335189):
+                failed.append(pkg)
+        if failed:
+            print("\n! Not installed: " + ", ".join(failed))
+            print("  Some packages install only for a regular user: if this window runs as administrator,")
+            print("  open a normal PowerShell (not 'Run as administrator') and run:")
+            for pkg in failed:
+                print(f"    winget install --id {pkg} -e")
         config = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "nvim"
         git = shutil.which("git") or r"C:\Program Files\Git\cmd\git.exe"
     elif sys.platform == "darwin":
