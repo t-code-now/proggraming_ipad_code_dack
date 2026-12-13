@@ -892,7 +892,7 @@ async def main():
             print("  Close that window (or press Ctrl+C in it) and run this again.")
             if IS_WINDOWS:
                 print(f"  Or stop it with: Get-NetTCPConnection -LocalPort {args.port} -State Listen | "
-                      "ForEach-Object {{ Stop-Process -Id $_.OwningProcess -Force }}")
+                      "ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }")
             print(f"  (Or use another port: --port {args.port + 1})\n")
             return
         raise
