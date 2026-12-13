@@ -884,7 +884,18 @@ async def main():
     token = load_token(args.new_token)
     Path(args.projects).expanduser().mkdir(parents=True, exist_ok=True)
 
-    server = await asyncio.start_server(lambda r, w: client(r, w, args, token), args.host, args.port, limit=2**26)
+    try:
+        server = await asyncio.start_server(lambda r, w: client(r, w, args, token), args.host, args.port, limit=2**26)
+    except OSError as e:
+        if e.errno in (98, 48, 10048):  # address in use (Linux, macOS, Windows)
+            print(f"\n! Port {args.port} is already in use: a PyCode server is probably still running in another window.")
+            print("  Close that window (or press Ctrl+C in it) and run this again.")
+            if IS_WINDOWS:
+                print(f"  Or stop it with: Get-NetTCPConnection -LocalPort {args.port} -State Listen | "
+                      "ForEach-Object {{ Stop-Process -Id $_.OwningProcess -Force }}")
+            print(f"  (Or use another port: --port {args.port + 1})\n")
+            return
+        raise
     log(f"listening on {args.host}:{args.port} — projects in {Path(args.projects).expanduser()} — python {args.python}")
 
     tunnel = None
